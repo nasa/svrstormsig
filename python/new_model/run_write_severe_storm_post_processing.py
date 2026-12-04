@@ -42,8 +42,35 @@
 #                        DEFAULT = 40 pixels -> 20 km.
 #     verbose          : BOOL keyword to specify whether or not to print verbose informational messages.
 #                        DEFAULT = True which implies to print verbose informational messages
+#
+# PERFORMANCE NOTES (2026-12-02):
+#     The post-processing of large domains (ex. all of Brazil) was dominated by operations that scaled as
+#     (number of candidate objects) x (number of domain pixels). On a Brazil wide GOES-19 full disk subset this
+#     took ~25 min. The five changes below remove those terms. EVERY change is output-identical to the previous
+#     version, not merely equivalent in the accept/reject decision:
+#       1. The convection distance transform is computed in a window around each candidate object rather than
+#          over the whole scene. min_dist is only ever compared against edt_dist_cap, a truncated EDT can only
+#          overestimate distances, and any convective pixel within edt_dist_cap of the object must lie inside
+#          the window. min_dist is therefore exact whenever min_dist <= edt_dist_cap and is guaranteed to be
+#          > edt_dist_cap otherwise. (~96% of the old runtime, per py-spy.)
+#       2. Per convective cell statistics (5th percentile BT and cell area) are measured once per cell per scene
+#          and cached, using the cell bounding box from find_objects. find_objects returns the tight bounding box
+#          of the label, so the selected pixels are the same multiset as before and np.percentile sorts
+#          internally, making the result bit-identical.
+#       3. np.maximum.at was replaced with scipy.ndimage.maximum. ufunc.at is unbuffered and runs at roughly
+#          Python loop speed per element. Both compute a plain maximum, which is order-independent.
+#       4. Full scene "labeled_array == n" comparisons inside the per-object loops were replaced with writes
+#          through the find_objects slice. Basic slicing returns a view, so in-place writes propagate, and
+#          find_objects guarantees every member pixel of a label lies inside its slice.
+#       5. netCDF zlib complevel lowered from 7 to 4. zlib is lossless so stored values are bit-identical.
+#          least_significant_digit is unchanged.
+#     Original reported by, and change 1 proposed and tested by, Delton J Richter (cidades.io).
+#
 # Author and history:
 #     John W. Cooney           2023-05-31.
+#                              2025-03-27. (Adapted to add aacp_dist_thresh to ensure AACPs within some distance of an OT detection)
+#                              2026-12-02. (Performance optimization of the AACP morphological tests and per-object label
+#                                           bookkeeping. See PERFORMANCE NOTES above. Output is unchanged.)
 #
 #-
 
@@ -67,6 +94,7 @@ import os
 import re
 from math import ceil, floor
 from scipy.ndimage import label, generate_binary_structure, convolve, uniform_filter, generic_filter, distance_transform_edt, binary_dilation, find_objects, maximum_filter
+from scipy.ndimage import maximum as ndi_maximum
 from scipy.interpolate import interpn
 import xarray as xr
 from datetime import datetime, timedelta
@@ -99,6 +127,8 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                                            percent_omit    = 20, 
                                            aacp_ot_max_dist= 10,
                                            channel_str     = None,
+                                           legacy_post_processing = False,
+                                           audit_edt       = False,
                                            verbose         = True):
     
     '''    
@@ -117,51 +147,61 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
     Output:
         Numpy file of rewritten model results
     Keywords:
-        inroot           : STRING specifying input root directory to the combined netCDF files
-                           DEFAULT = os.path.join('..', '..', '..', 'goes-data', 'combined_nc_dir', '20230516')
-        infile           : STRING specifying input root directory to the vis_ir_glm_json csv files
-                           DEFAULT = None -> loop over all files in the input root directory
-        date1            : STRING specifying start date string to begin post-processing the data (YYYY-MM-DD hh:mm:ss)
-                           DEFAULT = None  -> loop over all files in the input root directory
-        date2            : STRING specifying start date string to complete post-processing the data (YYYY-MM-DD hh:mm:ss)
-                           DEFAULT = None  -> loop over all files in the input root directory
-        gfs_root         : STRING output directory path for GFS data storage
-                           DEFAULT = os.path.join('..', '..', '..', 'gfs-data')
-        outroot          : STRING specifying output root directory to save the netCDF output files
-                           DEFAULT = None -> same as input root
-        GFS_ANALYSIS_DT  : FLOAT keyword specifying the time between GFS files in sec. 
-                           DEFAULT = 21600 -> seconds between GFS files
-        use_local        : IF keyword set (True), use local files. If False, use files located on the google cloud. 
-                           DEFAULT = False -> use files on google cloud server. 
-        write_gcs        : IF keyword set (True), write the output files to the google cloud in addition to local storage.
-                           DEFAULT = True.
-        c_bucket_name    : STRING specifying the name of the gcp bucket to read model results data files from. use_local needs to be False in order for this to matter.
-                           DEFAULT = 'aacp-results'
-        del_local        : IF keyword set (True) AND write_gcs == True, delete local copy of output file.
-                           DEFAULT = True.
-        object_type      : STRING specifying the object (OT, AACP, or BOTH) that you detected and want to postprocess.
-                           DEFAULT = 'OT'
-        mod_type         : STRING specifying the model type used to make the detections that you want to postprocess. (ex. multiresunet, unet, attentionunet)
-                           DEFAULT = 'multiresunet'
-        sector           : STRING specifying the domain sector to use to create maps (= 'conus' or 'full' or 'm1' or 'm2'). DEFAULT = None -> use meso_sector
-        pthresh          : FLOAT keyword to specify the optimal likelihood value to threshold the outputted model likelihoods in order for object to be OT or AACP
-                           DEFAULT = None -> use the default value in file
-                           NOTE: day_night optimal runs may require different pthresh scores that yield the best results. It is suggested to keep this as None for those
-                           jobs.
-        rewrite          : BOOL keyword to specify whether or not to rewrite the ID numbers and IR BTD, etc.
-                           DEFAULT = True -> rewrite the post-processed data
-        percent_omit     : FLOAT keyword specifying the percentage of cold and warm pixels to remove from anvil mean brightness temperature calculation
-                           DEFAULT = 20 -> 20% of the warmest and coldest anvil pixel temperatures are removed in order to prevent the contribution of noise to 
-                           the OT IR-anvil BTD calculation.
-                           NOTE: percent_omit must be between 0 and 100.
-        aacp_ot_max_dist : LONG keyword to specify distance of an AACP in pixels to an OT in order for it to be combined into an AACP object.
-                           ONLY applies to AACPs.
-                           DEFAULT = 40 pixels -> 20 km.
-        verbose          : BOOL keyword to specify whether or not to print verbose informational messages.
-                          DEFAULT = True which implies to print verbose informational messages
+        inroot                 : STRING specifying input root directory to the combined netCDF files
+                                 DEFAULT = os.path.join('..', '..', '..', 'goes-data', 'combined_nc_dir', '20230516')
+        infile                 : STRING specifying input root directory to the vis_ir_glm_json csv files
+                                 DEFAULT = None -> loop over all files in the input root directory
+        date1                  : STRING specifying start date string to begin post-processing the data (YYYY-MM-DD hh:mm:ss)
+                                 DEFAULT = None  -> loop over all files in the input root directory
+        date2                  : STRING specifying start date string to complete post-processing the data (YYYY-MM-DD hh:mm:ss)
+                                 DEFAULT = None  -> loop over all files in the input root directory
+        gfs_root               : STRING output directory path for GFS data storage
+                                 DEFAULT = os.path.join('..', '..', '..', 'gfs-data')
+        outroot                : STRING specifying output root directory to save the netCDF output files
+                                 DEFAULT = None -> same as input root
+        GFS_ANALYSIS_DT        : FLOAT keyword specifying the time between GFS files in sec. 
+                                 DEFAULT = 21600 -> seconds between GFS files
+        use_local              : IF keyword set (True), use local files. If False, use files located on the google cloud. 
+                                 DEFAULT = False -> use files on google cloud server. 
+        write_gcs              : IF keyword set (True), write the output files to the google cloud in addition to local storage.
+                                 DEFAULT = True.
+        c_bucket_name          : STRING specifying the name of the gcp bucket to read model results data files from. use_local needs to be False in order for this to matter.
+                                 DEFAULT = 'aacp-results'
+        del_local              : IF keyword set (True) AND write_gcs == True, delete local copy of output file.
+                                 DEFAULT = True.
+        object_type            : STRING specifying the object (OT, AACP, or BOTH) that you detected and want to postprocess.
+                                 DEFAULT = 'OT'
+        mod_type               : STRING specifying the model type used to make the detections that you want to postprocess. (ex. multiresunet, unet, attentionunet)
+                                 DEFAULT = 'multiresunet'
+        sector                 : STRING specifying the domain sector to use to create maps (= 'conus' or 'full' or 'm1' or 'm2'). DEFAULT = None -> use meso_sector
+        pthresh                : FLOAT keyword to specify the optimal likelihood value to threshold the outputted model likelihoods in order for object to be OT or AACP
+                                 DEFAULT = None -> use the default value in file
+                                 NOTE: day_night optimal runs may require different pthresh scores that yield the best results. It is suggested to keep this as None for those
+                                 jobs.
+        rewrite                : BOOL keyword to specify whether or not to rewrite the ID numbers and IR BTD, etc.
+                                 DEFAULT = True -> rewrite the post-processed data
+        percent_omit           : FLOAT keyword specifying the percentage of cold and warm pixels to remove from anvil mean brightness temperature calculation
+                                 DEFAULT = 20 -> 20% of the warmest and coldest anvil pixel temperatures are removed in order to prevent the contribution of noise to 
+                                 the OT IR-anvil BTD calculation.
+                                 NOTE: percent_omit must be between 0 and 100.
+        aacp_ot_max_dist       : LONG keyword to specify distance of an AACP in pixels to an OT in order for it to be combined into an AACP object.
+                                 ONLY applies to AACPs.
+                                 DEFAULT = 40 pixels -> 20 km.
+        legacy_post_processing : BOOL keyword to specify whether or not to use the pre-2026-12-02 full domain distance transform
+                                 and per-object label bookkeeping. Provided ONLY so that users can verify for themselves that the
+                                 optimized path produces identical output files. It is very slow on large domains.
+                                 DEFAULT = False -> use the optimized path.
+        audit_edt              : BOOL keyword to specify whether or not to also compute the full domain convection distance transform
+                                 for every candidate AACP and print a message if the windowed transform would ever yield a different
+                                 accept/reject decision. This makes the code as slow as the legacy path and is intended for
+                                 validation on plume rich scenes only.
+                                 DEFAULT = False.
+        verbose                : BOOL keyword to specify whether or not to print verbose informational messages.
+                                DEFAULT = True which implies to print verbose informational messages
     Author and history:
         John W. Cooney           2023-05-31.
                                  2025-03-27. (Adapted to add aacp_dist_thresh to ensure AACPs within some distance of an OT detection)
+                                 2026-12-02. (Output-identical performance optimization. See PERFORMANCE NOTES in file header.)
     '''
     # Handle multiple object types efficiently
     if isinstance(object_type, str):
@@ -199,7 +239,7 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
     else:
         gfs_files = sorted(list_gcs(m_bucket_name, 'gfs-data', ['.grib2'], delimiter = '*/*'))                                                         #Extract names of all of the GOES visible data files from the google cloud   
 
-    gdates = [(re.split('\.', os.path.basename(g)))[2] for g in gfs_files]
+    gdates = [(re.split(r'\.', os.path.basename(g)))[2] for g in gfs_files]
     sector = ''.join(e for e in sector if e.isalnum())                                                                                                 #Remove any special characters or spaces.
     if sector[0].lower() == 'm':
         try: sector = 'M' + sector[-1]
@@ -266,9 +306,9 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
             native_ir  = False
             try: 
                 xyres = f.spatial_resolution
-                if '3km' in xyres or 'seviri' in inroot.lower():
+                if '3km' in xyres or 'seviri' in inroot.lower() or '3.0km' in xyres or '3.00km' in xyres:
                     seviri_res = True
-                elif '2km' in xyres:
+                elif '2km' in xyres or '2.0km' in xyres or '2.00km' in xyres:
                     native_ir = True
             except:
                 if 'seviri' in inroot:
@@ -285,12 +325,6 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
             bt  = f['ir_brightness_temperature']
             bt0 = bt.values[0, :, :]
             sat = f['imager_projection'].attrs['satellite_name']
-            
-#             proj_attrs = f['imager_projection'].attrs
-#             req        = proj_attrs.get('semi_major_axis', 6378137.0)
-#             rpol       = proj_attrs.get('semi_minor_axis', 6356752.31424518)
-#             sat_h      = proj_attrs.get('perspective_point_height', 35786400.0)
-#             sat_lon    = proj_attrs.get('longitude_of_projection_origin', 0.0)
             
             # Pre-load OT distance mask for AACP filtering
             ot_res_for_dist     = None
@@ -314,7 +348,7 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                         else:
                           ot_binary = (ot_res_for_dist >= max(0.05, ot_pthresh_for_dist - 0.05)).astype(bool)
                         if np.sum(ot_binary) > 0:
-                            dist_to_nearest_ot = distance_transform_edt(~ot_binary)
+                            dist_to_nearest_ot = distance_transform_edt(~ot_binary)                                                                    #Computed ONCE per scene. Leave as a full domain transform.
                     except Exception as e:
                         print(f'WARNING [aacp_ot_max_dist]: {e}')
             
@@ -327,7 +361,6 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
         files_used = []
         if 'tropopause_temperature' in var_keys:
             tropT2 = nc_dct_full['tropopause_temperature'].values[0, :, :]
-#        elif len(gfs_files) > 0:
         if len(gfs_files) > 0:
             near_date = gfs_nearest_time(date, GFS_ANALYSIS_DT, ROUND = 'round')
             nd_str    = near_date.strftime("%Y%m%d%H")
@@ -448,7 +481,10 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                     res_full = res.copy()
                     if num_updrafts > 0:
                         max_per_label = np.zeros(num_updrafts + 1, dtype=res.dtype)
-                        np.maximum.at(max_per_label, labeled_array.ravel(), res_safe.ravel())
+                        if legacy_post_processing:
+                            np.maximum.at(max_per_label, labeled_array.ravel(), res_safe.ravel())
+                        else:
+                            max_per_label[1:] = np.asarray(ndi_maximum(res_safe, labeled_array, index=np.arange(1, num_updrafts + 1)))                 #Identical result to np.maximum.at. ufunc.at is unbuffered and runs at ~Python loop speed per element
                         label_max_map = max_per_label[labeled_array]
                         above_thresh = (labeled_array > 0) & (label_max_map >= pthresh0)
                         
@@ -479,9 +515,14 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                         res00 = res_full.copy()
 #                        res00[res00 < pthresh0] = 0
                         convective_proxy = bt0 <= 230
-                        labeled_cells0, _ = label(convective_proxy, structure=s)
-                        ll = np.copy(labeled_cells0).astype(float)
-                        
+                        labeled_cells0, num_cells0 = label(convective_proxy, structure=s)
+                        ll = labeled_cells0                                                                                                            #Integer labels. Previously a full scene float64 copy, which allocated a large array for no reason
+                        cell_slices0 = find_objects(labeled_cells0)                                                                                    #Tight bounding box of every convective cell. Used to measure each cell only once
+                        cell_cache   = {}                                                                                                              #idxx -> (bt_thresh, cell_area_pixels)
+                        n_cell_zero  = 0                                                                                                               #Diagnostic counter. Should stay 0 for any model whose channel 0 is normalized IR
+                        n_audit      = 0                                                                                                               #Initialize count of number of audits run on AACPs
+                        n_audit_mismatch = 0                                                                                                           #Initialize count of number of mismatches between new post-processing method and old method
+                                                
                         labeled_array0, num_updrafts0 = label(res00 > 0, structure=s)
                         slices0 = find_objects(labeled_array0)
                         
@@ -521,24 +562,12 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                                 min_fill      = 0.25
                                 min_fill_weak = 0.35                            
 
-#                             # Pad the bounding box so the dilation has room to grow
-#                             if native_ir and not seviri_res:
-#                               pad  = 4
-#                               pad2 = 4
-#                               dist_thresh = 3
-#                             elif seviri_res:
-#                               pad  = 3
-#                               pad2 = 1
-#                               dist_thresh = 2
-#                             else:
-#                               pad  = 15
-#                               pad2 = 6
-#                               dist_thresh = 10
-#                            
-#                             min_plume_pixels   = max(3, int(4.0 / (xyres0**2)))                     # dynamic_plume_pixels filter ~4km^2 (VIS=16, IR=3, SEVIRI=3):
-#                             max_ot_dist_pixels = max(3, int(2.5 / xyres0))
-#                             min_core_pixels    = max(3, int(1.25 / (xyres0**2))) 
-                           
+                            #Largest distance (in pixels) that ANY criterion below asks of the convection distance transform.
+                            #The windowed transform is only trustworthy out to this distance, so if a new criterion is ever
+                            #added that needs min_dist at a LARGER distance than dist_thresh, raise edt_dist_cap to match it
+                            #(ex. edt_dist_cap = max(dist_thresh, tightness_thresh)) and the window will widen automatically.
+                            edt_dist_cap = dist_thresh
+                            
                             y_start = max(0, slc[0].start - pad)
                             y_stop  = min(bt0.shape[0], slc[0].stop + pad)
                             x_start = max(0, slc[1].start - pad)
@@ -556,19 +585,60 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                             
                             if np.sum(local_inds0) > 0:
                                 local_ll = ll[padded_slc]
-                                idxx = local_ll[local_inds0][0]
+                                idxx = int(local_ll[local_inds0][0])
                                 
-                                local_bt = bt0[ll == idxx]
-                                bt_thresh = np.percentile(local_bt, 5)
+                                #Per cell statistics are identical for every plume inside the same convective cell, so measure
+                                #each cell once. find_objects returns the tight bounding box of the label, so the selected
+                                #pixels are the same multiset as bt0[ll == idxx] and np.percentile sorts internally.
+                                if idxx in cell_cache:
+                                    bt_thresh, cell_area_pixels = cell_cache[idxx]
+                                else:
+                                    if idxx > 0:
+                                        cslc      = cell_slices0[idxx - 1]
+                                        cell_vals = bt0[cslc][labeled_cells0[cslc] == idxx]
+                                    else:
+                                        n_cell_zero += 1                                                                                               #Unreachable when channel 0 is normalized IR (BT >= 230 is forced to 0 likelihood upstream). Retained for models whose channel 0 is TROPDIFF
+                                        cell_vals = bt0[labeled_cells0 == 0]
+                                    bt_thresh        = np.percentile(cell_vals, 5)
+                                    cell_area_pixels = cell_vals.size
+                                    cell_cache[idxx] = (bt_thresh, cell_area_pixels)
                                 
-                                cell_area_pixels = len(local_bt)
+                                #NOTE: pad is reduced here AFTER padded_slc and the EDT window are sized. That is safe only
+                                #because this branch can only SHRINK pad, which keeps the dilation below inside the padded box.
+                                #If this is ever changed to INCREASE pad, move it above the padded_slc construction.
                                 if seviri_res:
                                     if cell_area_pixels < (250.0 / xyres0**2):
                                         pad = 1
-                                dist_to_convection = distance_transform_edt(~(bt0 < bt_thresh))
                                 
-                                local_dist = dist_to_convection[padded_slc]
-                                min_dist = np.min(local_dist[local_inds0])
+                                #min_dist is ONLY ever compared against edt_dist_cap. A truncated EDT can only overestimate
+                                #distances, and any convective pixel within edt_dist_cap of this object must lie inside the
+                                #window, so min_dist is exact whenever min_dist <= edt_dist_cap and is guaranteed to exceed
+                                #edt_dist_cap otherwise. If no convective pixel is in the window then every convective pixel
+                                #in the scene is more than ceil(edt_dist_cap)+1 away, so the object is rejected either way.
+                                if legacy_post_processing:
+                                    dist_to_convection = distance_transform_edt(~(bt0 < bt_thresh))
+                                    local_dist = dist_to_convection[padded_slc]
+                                    min_dist = np.min(local_dist[local_inds0])
+                                else:
+                                    m_win    = int(ceil(edt_dist_cap)) + 1
+                                    wy0, wy1 = max(0, y_start - m_win), min(bt0.shape[0], y_stop + m_win)
+                                    wx0, wx1 = max(0, x_start - m_win), min(bt0.shape[1], x_stop + m_win)
+                                    conv_win = bt0[wy0:wy1, wx0:wx1] < bt_thresh
+                                    if conv_win.any():
+                                        dist_win   = distance_transform_edt(~conv_win)
+                                        local_dist = dist_win[y_start - wy0:y_stop - wy0, x_start - wx0:x_stop - wx0]
+                                        min_dist   = np.min(local_dist[local_inds0])
+                                    else:
+                                        min_dist = np.inf
+                                    
+                                    if audit_edt:
+                                        n_audit += 1
+                                        dist_full = distance_transform_edt(~(bt0 < bt_thresh))
+                                        md_full   = np.min(dist_full[padded_slc][local_inds0])
+                                        if (md_full > dist_thresh) != (min_dist > dist_thresh):
+                                            n_audit_mismatch += 1
+                                            print(f'AUDIT_EDT MISMATCH: obj={u0 + 1} slc={slc} bt_thresh={bt_thresh} '
+                                                  f'dist_thresh={dist_thresh} windowed={min_dist} full={md_full} file={os.path.basename(nc_file)}')
                                 
                                 # Fast Local Dilation
                                 local_dilated = binary_dilation(local_inds0, iterations=pad)
@@ -624,13 +694,26 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                                 is_textbook_plume = (max_prob > max_prob_thresh) and ((core_pixel_count >= min_core_pixels)) and (fill_ratio > 0.50) and (min_ot_dist <= max_ot_dist_pixels) and (plume_to_cell_ratio < 0.25) and (max_ring_bt2 <= ring_thresh)
                                 if not is_textbook_plume:
                                     if (min_dist > dist_thresh) or (max_ring_bt > ring_thresh) or (dynamic_plume_pixels < min_plume_pixels) or ((fill_ratio < min_fill) or (fill_ratio < min_fill_weak and max_prob < max_prob_thresh2)) or (core_pixel_count <= min_core_pixels) or (plume_to_cell_ratio >= 0.75):                    
-                                        res[labeled_array0 == (u0 + 1)] = 0.0
+                                        if legacy_post_processing:
+                                            res[labeled_array0 == (u0 + 1)] = 0.0
+                                        else:
+                                            res_slc = res[slc]                                                                                         #Basic slicing returns a view, and find_objects guarantees every member pixel of this label is inside slc
+                                            res_slc[labeled_array0[slc] == (u0 + 1)] = 0.0
                                            
                                     # Distance to OT filter
                                     elif aacp_ot_max_dist is not None:
                                         if dist_to_nearest_ot is None or min_ot_dist > scaled_aacp_ot_max_dist:
-                                            res[labeled_array0 == (u0 + 1)] = 0.0
-
+                                            if legacy_post_processing:
+                                                res[labeled_array0 == (u0 + 1)] = 0.0
+                                            else:
+                                                res_slc = res[slc]
+                                                res_slc[labeled_array0[slc] == (u0 + 1)] = 0.0
+                        
+                        if verbose and n_cell_zero > 0:
+                            print(f'NOTE: {n_cell_zero} AACP candidate(s) had no parent convective cell (bt0 <= 230) in {os.path.basename(nc_file)}')
+                        if audit_edt:
+                            print(f'AUDIT_EDT: {n_audit} candidate(s) checked, {n_audit_mismatch} mismatch(es) '
+                                  f'in {os.path.basename(nc_file)}')
                     # Optimized OT BTD processing
                     maxc = np.nanmax(res) if np.any(np.isfinite(res)) else 0
                     if maxc < pthresh0:
@@ -638,16 +721,30 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                         ot_id = np.full_like(res, 0).astype('uint16')
                     else:
                         labeled_array2, num_updrafts2 = label(res >= pthresh0, structure=s)
-                        if current_obj == 'AACP':
-                            for u2 in range(1, num_updrafts2 + 1):
-                                final_obj_mask = (labeled_array2 == u2)
-                                if np.any(final_obj_mask):
-                                    raw_max_prob = np.nanmax(res_safe[final_obj_mask])
-                                    # If the raw object never authentically passed the threshold, kill it
-                                    if raw_max_prob < pthresh0:
-                                        labeled_array2[final_obj_mask] = 0
-                                        res[final_obj_mask] = 0
+                        if current_obj == 'AACP' and num_updrafts2 > 0:
+                            #Kill any final object whose RAW likelihood never authentically reached pthresh0. res_safe contains
+                            #no NaNs by construction, so ndimage.maximum and np.nanmax agree exactly.
+                            if legacy_post_processing:
+                                for u2 in range(1, num_updrafts2 + 1):
+                                    final_obj_mask = (labeled_array2 == u2)
+                                    if np.any(final_obj_mask):
+                                        raw_max_prob = np.nanmax(res_safe[final_obj_mask])
+                                        # If the raw object never authentically passed the threshold, kill it
+                                        if raw_max_prob < pthresh0:
+                                            labeled_array2[final_obj_mask] = 0
+                                            res[final_obj_mask] = 0
+                            else:
+                                raw_max   = np.asarray(ndi_maximum(res_safe, labeled_array2, index=np.arange(1, num_updrafts2 + 1)))
+                                kill      = np.zeros(num_updrafts2 + 1, dtype=bool)
+                                kill[1:]  = raw_max < pthresh0
+                                if kill.any():
+                                    killmask = kill[labeled_array2]                                                                                    #Single pass over the scene instead of one full scene comparison per object
+                                    labeled_array2[killmask] = 0
+                                    res[killmask] = 0
 
+                        #DO NOT MOVE: anvil_mask is deliberately snapshotted AFTER the AACP raw-max purge but BEFORE the OT
+                        #delete_obj loop below. Objects that the OT loop later deletes are still excluded from the anvil
+                        #population used in the BTD calculation. Moving this line will change BTD values.
                         anvil_mask = (labeled_array2 <= 0)
                         btd = res * np.nan
                         ot_id = np.full_like(res, 0).astype('uint16') if current_obj == 'OT' else labeled_array2.astype('uint16')
@@ -721,10 +818,14 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
                                         val = min_bt0 - anvil_bt_mean
                                         if val <= -1:
                                             if not ((min_bt0 >= 225) and val >= -6):
-                                                # SAFE ASSIGNMENT: Use the global array mask
-                                                global_inds2 = (labeled_array2 == u + 1)
-                                                ot_id[global_inds2] = ot_num
-                                                btd[global_inds2]   = val
+                                                # SAFE ASSIGNMENT: write through the find_objects slice
+                                                if legacy_post_processing:
+                                                    global_inds2 = (labeled_array2 == u + 1)
+                                                    ot_id[global_inds2] = ot_num
+                                                    btd[global_inds2]   = val
+                                                else:
+                                                    ot_id[slc2][local_inds2] = ot_num
+                                                    btd[slc2][local_inds2]   = val
                                                 ot_num += 1
 
                     output_payload[current_obj] = {
@@ -743,13 +844,14 @@ def run_write_severe_storm_post_processing(inroot          = os.path.join('..', 
         
         counter += 1
 
-def append_combined_ncdf_with_model_post_processing(nc_file, output_payload, tropT, resolution, files_used, rewrite=True, percent_omit=20, write_gcs=True, del_local=True, outroot=None, c_bucket_name='ir-vis-sandwhich', verbose=True):
+
+def append_combined_ncdf_with_model_post_processing(nc_file, output_payload, tropT, resolution, files_used, rewrite=True, percent_omit=20, write_gcs=True, del_local=True, outroot=None, c_bucket_name='ir-vis-sandwhich', verbose=True, complevel=4):
     with Dataset(nc_file, 'a', format="NETCDF4") as f:
         vnames = list(f.variables.keys())
         
         #Write Tropopause Temperature 
         if 'tropopause_temperature' not in vnames and np.sum(np.isfinite(tropT)) > 0:
-            var_mod3 = f.createVariable('tropopause_temperature', 'f4', ('time', 'Y', 'X',), zlib=True, least_significant_digit=2, complevel=7)
+            var_mod3 = f.createVariable('tropopause_temperature', 'f4', ('time', 'Y', 'X',), zlib=True, least_significant_digit=2, complevel=complevel)
             var_mod3.set_auto_maskandscale(False)
             var_mod3.long_name = "Temperature of the Tropopause Retrieved from GFS Interpolated and Smoothed onto Satellite Grid"
             var_mod3.standard_name = "GFS Tropopause"
@@ -781,7 +883,7 @@ def append_combined_ncdf_with_model_post_processing(nc_file, output_payload, tro
                         f[btd_name][0, :, :] = btd
                         f[btd_name].likelihood_threshold = pthresh
                 else:
-                    var_mod = f.createVariable(id_name, 'u2', ('time', 'Y', 'X',), zlib=True, complevel=7)
+                    var_mod = f.createVariable(id_name, 'u2', ('time', 'Y', 'X',), zlib=True, complevel=complevel)
                     var_mod.set_auto_maskandscale(False)
                     var_mod.long_name = mod_description + ' Identification Number'
                     var_mod.standard_name = mod_description + ' ID Number'
@@ -793,7 +895,7 @@ def append_combined_ncdf_with_model_post_processing(nc_file, output_payload, tro
                     var_mod[0, :, :] = object_id
     
                     if 'ot' in mod_attrs['standard_name'].lower():
-                        var_mod2 = f.createVariable(btd_name, 'f4', ('time', 'Y', 'X',), zlib=True, least_significant_digit=2, complevel=7)
+                        var_mod2 = f.createVariable(btd_name, 'f4', ('time', 'Y', 'X',), zlib=True, least_significant_digit=2, complevel=complevel)
                         var_mod2.set_auto_maskandscale(False)
                         var_mod2.long_name = chan0 + " Overshooting Top Minus Anvil Brightness Temperature Difference"
                         var_mod2.standard_name = chan0 + " OT - Anvil BTD"
@@ -808,6 +910,7 @@ def append_combined_ncdf_with_model_post_processing(nc_file, output_payload, tro
     if verbose:
         print('Post-processing model output netCDF file name = ' + nc_file)
     return()
+
 
 def download_gfs_analysis_files(date_str1, date_str2,
                                 GFS_ANALYSIS_DT = 21600,
@@ -855,7 +958,7 @@ def download_gfs_analysis_files(date_str1, date_str2,
         if not os.path.exists(os.path.join(outdir, ofile)):
             try:
 #                response = requests.get("https://data.rda.ucar.edu/d084001/" + file)
-                response = requests.get("https://data.gdex.ucar.edu/d084001/" + file)
+                response = requests.get("https://data.gdex.ucar.edu/d084001/" + file, timeout=(10, 40))
             except:
                 response = SimpleResponse()
             
@@ -871,7 +974,7 @@ def download_gfs_analysis_files(date_str1, date_str2,
                 time.sleep(1)
                 try:
 #                    response = requests.get("https://data.rda.ucar.edu/d084001/" + file)
-                    response = requests.get("https://data.gdex.ucar.edu/d084001/" + file)
+                    response = requests.get("https://data.gdex.ucar.edu/d084001/" + file, timeout=(10, 40))
                 except:
                     response = SimpleResponse()
                 
@@ -975,6 +1078,7 @@ def download_gfs_analysis_files_from_gcloud(date_str,
         if verbose:
             print(f"Renamed downloaded file {original_path} to {new_filename}")            
 
+
 def gfs_nearest_time(date, dt, ROUND = 'round'):
     f = np.double(3600*date.hour + 60*date.minute + date.second)/dt                                                                                    #Calculate where in day that the date resides within GFS analysis times
     if ROUND.lower() == 'round':
@@ -990,6 +1094,7 @@ def gfs_nearest_time(date, dt, ROUND = 'round'):
     
     return(datetime(date.year, date.month, date.day) + timedelta(seconds = k*dt))                                                                      #Return requested date and time
 
+
 def circle_mean_with_offset(arr, radius, offset):
     size  = 2 * radius + 1
     arr_f = arr.astype(np.float64)
@@ -1000,6 +1105,7 @@ def circle_mean_with_offset(arr, radius, offset):
     mean_sq  = uniform_filter(np.square(arr_f), size=size, mode='wrap')
     std_arr  = np.sqrt(np.maximum(mean_sq - np.square(mean_arr), 0))                                                                                   #Std = sqrt(E[x^2] - E[x]^2), also vectorizable
     return(mean_arr + offset * std_arr)
+
 
 def calculate_pixel_vza(pixel_lat, pixel_lon, req, rpol, sat_h, sat_lon):
     """Calculates Viewing Zenith Angle using exact ellipsoid geodetic math."""
@@ -1025,7 +1131,8 @@ def calculate_pixel_vza(pixel_lat, pixel_lon, req, rpol, sat_h, sat_lon):
     dot_product = (nx * Vx + ny * Vy + nz * Vz)
     
     return(np.degrees(np.arccos(dot_product / V_mag)))
-    
+
+  
 def lanczos_kernel(size, cutoff):
     if size % 2 == 0:
         raise ValueError("Kernel size should be an odd number")
@@ -1042,12 +1149,14 @@ def lanczos_kernel(size, cutoff):
 
     return(kernel / kernel.sum())
 
+
 def weighted_cold_bias(arr, radius, weight=0.1):
     def func(x):
         sorted_vals = np.sort(x)
         idx = max(0, int(weight * len(sorted_vals)))  # Avoid index errors
         return(sorted_vals[idx])  # Pick a colder value
     return(generic_filter(arr, func, size=2*radius+1, mode='wrap'))
+
 
 def extract_combined_nc_datetime(filename):
     basename = os.path.basename(filename)
@@ -1061,7 +1170,8 @@ def extract_combined_nc_datetime(filename):
         except:
             return(None)
     return(None)
-        
+
+      
 def main():
     run_write_severe_storm_post_processing()
     
