@@ -134,6 +134,15 @@
 #                              2026-09-30. MINOR REVISION. Fixed issue where user tried to use optimal models but could not change the likelihood threshold because it was buried inside of 
 #                                          a seamless transition block. User should now be able to specify the threshold they would like to use for all model types.
 #                              2026-10-08. MAJOR REVISION. Added AACP detection capability for SEVIRI data. 
+#                              2026-12-04. MAJOR REVISION. This major release introduces a fundamental transition for GOES and MTG data processing, alongside massive performance optimizations across the entire software suite. 
+#                                          Following the SEVIRI V5.0.0 release, we have now transitioned the geolocation and variable reading framework for GOES and MTG to use the highly efficient satpy Python module. 
+#                                          To accompany satpy integration, we introduced atomic caching. This drastically reduces the time required to combine netCDF data for sequential scans without inflating RAM usage. 
+#                                          IMPORTANT 1: Existing users prior to Version 5.0.0 MUST create a new conda environment to run this update because satpy and our newly upgraded machine learning backend 
+#                                          are incompatible with the older modules installed in previous software versions.
+#                                          IMPORTANT 2: Because of rounding differences in satpy and an adjusted 0.3 degree domain buffer, the ML scene slices are slightly different. While high-confidence object detections 
+#                                          will remain about the same, objects right on the threshold border may receive slightly different likelihood scores. Differences are minimal, but this should be noted when comparing 
+#                                          Version 5.2.0 outputs to previous releases.
+#                                          Version 5.2.0 also resolves a massive computational bottleneck in the AACP post-processing script.
 #-
 
 #### Environment Setup ###
@@ -149,6 +158,10 @@ warnings.filterwarnings("ignore", category=RuntimeWarning, module="dask")
 
 # Suppress harmless post-processing NaN subtraction warnings
 warnings.filterwarnings("ignore", message="invalid value encountered in subtract")
+
+warnings.filterwarnings("ignore", category=RuntimeWarning, module="numeric")
+warnings.filterwarnings("ignore", message="invalid value encountered in cast")
+
 import numpy as np
 import tensorflow as tf
 from tensorflow.keras import Input
@@ -242,6 +255,7 @@ from glm_gridder.run_download_seviri_iodc_data import *
 from glm_gridder.run_download_seviri_iodc_data_parallel import *
 from glm_gridder.run_seviri_create_image_from_three_modalities import *
 from glm_gridder.run_seviri_create_image_from_three_modalities2 import *
+from glm_gridder.combine_ir_glm_vis_parallel import _DISK_LATLON_CACHE_DIR
 from EDA.seviri_create_vis_ir_numpy_arrays_from_netcdf_files2 import *
 
 
@@ -278,11 +292,13 @@ def run_all_plume_updraft_model_predict(verbose     = True,
   Output:
       Model run output files
   '''  
-  print('SVRSTORMSIG Software VERSION: 5.1.0')
+  print('SVRSTORMSIG Software VERSION: 5.2.0')
   print()
   if sys.path[0] != '':
     os.chdir(sys.path[0])                                                                                                          #Change directory to the system path of file 
-
+  
+  _prune_disk_cache(max_gb = 5.0)                                                                                                  #Remove old caches from directory that saves lon/lat information for optimized runs
+  
   use_native_ir = False                                                                                                            #Constant set up but will change to True if IR only model is being use
   use_seviri_ir = False
   if config_file == None:
@@ -1736,6 +1752,7 @@ def run_all_plume_updraft_model_predict(verbose     = True,
         no_download = False
       else:
         no_download = True
+
     if no_download:
       if vals[5] != 'None':
         raw_data_root = vals[5]                                                                                                    #User specifies location of raw data files since the files do not need to be downloaded
@@ -3803,6 +3820,20 @@ def run_all_plume_updraft_model_predict(verbose     = True,
       print(f"Date from model checkpoint file path: {prc_date}")
       print(f"Use new TROPDIFF weighting? {new_weights}")
   
+  # SAFEGUARD: Prevent Full Disk runs at 0.5km without subsetting
+  if ('goes' in sat.lower() or 'mtg' in sat.lower() or 'mti' in sat.lower()):
+    if sector.lower() in ['full', 'f']:
+      if (region is None or str(region).lower() == 'none' or region == '') and len(xy_bounds) == 0:
+        if not use_native_ir:
+          print('\n=================================================================================')
+          print('ERROR: FULL DISK 0.5 KM RESOLUTION RUN DETECTED')
+          print('Running the model over the entire Full Disk domain for GOES or MTG at 0.5 km ')
+          print('resolution requires massive amounts of RAM and will likely crash your system.')
+          print('Please constrain your run by specifying a region/xy_bounds.')
+          print('=================================================================================\n')
+          print('Exiting program.')
+          exit()
+
   if drcs:
     use_glm = True
   if nhours == None:
@@ -3941,7 +3972,7 @@ def run_all_plume_updraft_model_predict(verbose     = True,
     
     tstart0 = datetime.strptime(str(tstart), "%Y%m%d")
     tend0   = datetime.strptime(str(tend), "%Y%m%d")
-
+    t0 = time.time()
     postproc_tasks = []
     if tstart0 == tend0:
         u          = tstart0.strftime("%Y%m%d")
@@ -4003,6 +4034,7 @@ def run_all_plume_updraft_model_predict(verbose     = True,
         with concurrent.futures.ProcessPoolExecutor(max_workers=2) as executor:
             # Map the helper function to the list of task dictionaries
             results = executor.map(_parallel_post_process, postproc_tasks)
+    print('Time to run post-processing netCDF file = ' + str(time.time() - t0) + 'sec')
             
 #     while tstart0 <= tend0:
 #       u          = tstart0.strftime("%Y%m%d")
@@ -4381,6 +4413,29 @@ def _parallel_post_process(kwargs):
         return(f"Successfully post-processed: {kwargs['inroot']}")
     except Exception as e:
         return(f"Error post-processing {kwargs['inroot']}: {str(e)}")
+  
+        
+def _prune_disk_cache(max_gb=4.0, verbose=True):
+    """Delete oldest lat/lon cache files once the directory exceeds max_gb."""
+    try:
+        if not os.path.isdir(_DISK_LATLON_CACHE_DIR):
+            return
+        files = [os.path.join(_DISK_LATLON_CACHE_DIR, fn)
+                 for fn in os.listdir(_DISK_LATLON_CACHE_DIR) if fn.endswith('.npy')]
+        total = sum(os.path.getsize(p) for p in files)
+        if verbose:
+            print('lat/lon cache: %d files, %.2f GB' % (len(files), total / 1024.0**3))
+        if total <= max_gb * 1024**3:
+            return
+        for p in sorted(files, key=os.path.getatime):          # oldest access first
+            total -= os.path.getsize(p)
+            os.remove(p)
+            if verbose:
+                print('  pruned ' + os.path.basename(p))
+            if total <= 0.5 * max_gb * 1024**3:
+                break
+    except Exception as e:
+        print('Could not prune lat/lon cache (%s)' % e)
         
         
 def main():
