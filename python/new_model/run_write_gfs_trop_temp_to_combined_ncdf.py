@@ -53,6 +53,7 @@ import time
 from netCDF4 import Dataset
 import pandas as pd
 import pygrib
+from collections import OrderedDict
 import sys
 from scipy.ndimage import convolve, generic_filter
 from scipy.interpolate import interpn
@@ -64,6 +65,41 @@ from new_model.run_write_severe_storm_post_processing import download_gfs_analys
 #from glm_gridder.dataScaler import DataScaler
 from gridrad.rdr_sat_utils_jwc import gfs_interpolate_tropT_to_goes_grid, convert_longitude
 #from visualize_results.gfs_contour_trop_temperature import gfs_contour_trop_temperature
+
+
+_LL_CACHE     = OrderedDict()                                                                                                                          #key -> (x_sat converted, y_sat)
+_LL_CACHE_MAX = 2                                                                                                                                      #2, not 1: tolerates one meso reposition without thrashing
+_LL_MAX_PIX   = 100_000_000                                                                                                                            #Do NOT cache a full-disk 500 m grid (4.7e8 px -> 3.8 GB/pair)
+
+def _coords_for(path):
+    '''
+    lon/lat for a combined file, cached on CHEAP global attributes that change
+    whenever the domain changes. A repositioned meso sector produces different
+    geospatial_lat/lon_min/max, so it gets a fresh entry rather than a stale hit.
+    Correctness never depends on the cache -- a miss just re-reads the file.
+    '''
+    with Dataset(path, 'r') as d:
+        ny, nx = len(d.dimensions['Y']), len(d.dimensions['X'])
+        key = (ny, nx,
+               str(getattr(d, 'geospatial_lat_min', '')), str(getattr(d, 'geospatial_lat_max', '')),
+               str(getattr(d, 'geospatial_lon_min', '')), str(getattr(d, 'geospatial_lon_max', '')),
+               str(getattr(d, 'x_inds', '')),             str(getattr(d, 'y_inds', '')),
+               str(getattr(d, 'spatial_resolution', '')))
+        if key in _LL_CACHE:
+            _LL_CACHE.move_to_end(key)
+            return(_LL_CACHE[key])
+
+        lon = np.copy(np.asarray(d.variables['longitude'][:, :]))
+        lat = np.copy(np.asarray(d.variables['latitude'][:, :]))
+
+    x_sat = convert_longitude(lon, to_model = True)                                                                                                    #Converted once per domain, not once per file
+    if (ny * nx) <= _LL_MAX_PIX:
+        _LL_CACHE[key] = (x_sat, lat)
+        while len(_LL_CACHE) > _LL_CACHE_MAX:
+            _LL_CACHE.popitem(last = False)
+    return(x_sat, lat)
+
+
 def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..', '..', '..', 'goes-data', 'combined_nc_dir', '20230516'),
                                              gfs_root        = os.path.join('..', '..', '..', 'gfs-data'),
                                              outroot         = None, 
@@ -114,7 +150,6 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
     Author and history:
         John W. Cooney           2023-11-03.
     '''
-    
     inroot   = os.path.realpath(inroot)                                                                                                                #Create link to real path so compatible with Mac
     gfs_root = os.path.realpath(gfs_root)                                                                                                              #Create link to real path so compatible with Mac
     d_str    = os.path.basename(inroot)                                                                                                                #Extract date string from the input root directory
@@ -209,8 +244,8 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
     lanczos_kernel0 = lanczos_kernel(7, 3)                                                                                                             #Define the Lanczos kernel (kernel size = 7x7; cutoff frequency = 3)
     lats    = []                                                                                                                                       #Initialize array to store latitudes and longitudes from GFS. If I have read it, then I do not need to read it again
     lons    = []                                                                                                                                       #Initialize array to store latitudes and longitudes from GFS. If I have read it, then I do not need to read it again
-    gfile00 = nc_files[0]                                                                                                                              #Initialize array to the latest GFS file that was read so do not need to read again
-    gfile11 = nc_files[0]                                                                                                                              #Initialize array to the latest GFS file that was read so do not need to read again
+    gfile00 = ''                                                                                                                                       #Initialize array
+    gfile11 = ''                                                                                                                                       #Initialize array
     s       = generate_binary_structure(2,2)
     counter = 0
     for l in range(len(nc_files)):
@@ -222,31 +257,14 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
         check  = 0
         nc_dct = {}
         con_files = []                                                                                                                                 #List to store contributing files to make the tropopause temperature. If contributing files are the same as before then no need to rewrite to netCDF
-        with xr.open_dataset(os.path.join(inroot, os.path.basename(nc_file))).load() as f:    
+        with xr.open_dataset(os.path.join(inroot, os.path.basename(nc_file))) as f:    
             dt64  = pd.to_datetime(f['time'].values[0])                                                                                                #Read in the date of satellite scan and convert it to Timestamp
             date  = datetime(dt64.year, dt64.month, dt64.day, dt64.hour, dt64.minute, dt64.second)                                                     #Convert Timestamp to datetime structure
-            x_sat = f['longitude'].values                                                                                                              #Extract latitude and longitude satellite domain
-            y_sat = f['latitude'].values                                                                                                               #Extract latitude and longitude satellite domain
             var_keys = list(f.keys())                                                                                                                  #Get list of variables contained within the netCDF file
             if any('tropopause_temperature' in k for k in var_keys):                                                                                   #Check to see if tropopause temperature was already written to combined netCDF file
                 check = 1                                                                                                                              #Set check to 1
                 con_files = f['tropopause_temperature'].attrs.get('contributing_files', [])
-
-#             try:
-#                 xyres = f.spatial_resolution
-#             except:
-#                 if 'visible_reflectance' in var_keys:
-#                     xyres = '0.5km at nadir'
-#                 else:    
-#                     xyres = '2km at nadir'
-#             if check == 0 or rewrite == True:
-#                 bt = f['ir_brightness_temperature']
-        
-#        xyres0 = np.float64(re.split('km', xyres)[0])
-        
         if check == 0 or rewrite:
-#             bt0   = bt.values[0, :, :]                 
-            x_sat = convert_longitude(x_sat, to_model = True)                                                                                          #Convert longitudes to be 0-360 degrees
             if not real_time:
                 near_date0 = gfs_nearest_time(date, GFS_ANALYSIS_DT, ROUND = 'down')                                                                   #Find nearest date to satellite scan
                 near_date1 = gfs_nearest_time(date, GFS_ANALYSIS_DT, ROUND = 'up')                                                                     #Find nearest date to satellite scan
@@ -334,6 +352,7 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
                         nowrite = True
                      
             if not nowrite:
+                x_sat, y_sat = _coords_for(os.path.join(inroot, os.path.basename(nc_file)))
                 if not use_local:
                     gfile0 = os.path.join(gfs_root, os.path.basename(os.path.dirname(os.path.dirname(gfs_file0))), os.path.basename(os.path.dirname(gfs_file0)), os.path.basename(gfs_file0))
                     gfile1 = os.path.join(gfs_root, os.path.basename(os.path.dirname(os.path.dirname(gfs_file1))), os.path.basename(os.path.dirname(gfs_file1)), os.path.basename(gfs_file1))
@@ -359,7 +378,6 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
                                 grb    = grbs.select(name='Temperature', typeOfLevel='tropopause')[0]                                                  #Extract tropopause temperatures from the GRIB file
                             except:
                                 grbs.close()
-#                                download_gfs_analysis_files('', '', infile = gfile0, verbose = True)
                                 download_gfs_analysis_files_from_gcloud('', infile = gfile0, verbose = True)
                                 grbs   = pygrib.open( gfile0 )                                                                                         #Open Grib file to read
                                 try:
@@ -390,10 +408,10 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
                             grb1    = grbs1.select(name='Temperature', typeOfLevel='tropopause')[0]                                                    #Extract tropopause temperatures from the GRIB file
                         except:
                             grbs1.close()
-                            download_gfs_analysis_files('', '', infile = gfile1, verbose = True)
+                            download_gfs_analysis_files_from_gcloud('', infile = gfile1, verbose = True)
                             grbs1   = pygrib.open( gfile1 )                                                                                            #Open Grib file to read
                             try:
-                                grb1    = grbs1.select(name='Temperature', typeOfLevel='tropopause')[0]                                                 #Extract tropopause temperatures from the GRIB file
+                                grb1    = grbs1.select(name='Temperature', typeOfLevel='tropopause')[0]                                                #Extract tropopause temperatures from the GRIB file
                             except:
                                 print('Bad GFS file. Unable to find tropopause temperature within the file.')
                                 print(os.path.realpath(gfile1))
@@ -406,12 +424,12 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
                         tropT1  = circle_mean_with_offset(tropT1, 20, -0.6)        
                         gfile11 = gfile1
                         p1      = 1
+
                     if gfile0 == '':
                         if len(lats) <= 0:
-                            lats, lons = grb.latlons()                                                                                                 #Extract GFS latitudes and longitudes
+                            lats, lons = grb1.latlons()                                                                                                #Extract GFS latitudes and longitudes
                             lats  = np.flip(lats[:, 0])                                                                                                #Put latitudes in ascending order in order to be interpolated onto satellite grid
                             lons  = convert_longitude(lons[0, :], to_model = True)
-                    
                     
                 if real_time or gfile1 == '' or gfile0 == '':
                     if real_time or gfile1 == '':
@@ -449,7 +467,7 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
                 
                 #Apply Lanczos kernel
                 tropT_fin = convolve(tropT_extended, lanczos_kernel0)
-                goes_trop_data = interpn((lats, lons_extended), tropT_fin, (y_sat, x_sat), method = 'linear', bounds_error = False, fill_value = np.nan)
+                goes_trop_data = interpn((lats, lons_extended), tropT_fin, (y_sat, x_sat), method = 'linear', bounds_error = False, fill_value = np.nan).astype(np.float32)
                 if p0 == 1:
                     grbs.close()
                 if p1 == 1:
@@ -466,6 +484,7 @@ def run_write_gfs_trop_temp_to_combined_ncdf(inroot          = os.path.join('..'
                         pref = os.path.dirname(nc_file)
     
                     write_to_gcs(c_bucket_name, pref, os.path.join(inroot, os.path.basename(nc_file)), del_local = del_local)    
+
         
 def append_combined_ncdf_with_gfs_trop_temp(nc_file, tropT, files_used = [], rewrite = True, verbose = True):
   '''
@@ -485,22 +504,20 @@ def append_combined_ncdf_with_gfs_trop_temp(nc_file, tropT, files_used = [], rew
 
   with Dataset(nc_file, 'a', format="NETCDF4") as f:                                                                                                   #Open combined netCDF file to append with model results
     keys0 = f.variables.keys()
-    lat   = np.copy(np.asarray(f.variables['latitude'][:,:]))                                                                                          #Read latitude from combined netCDF file to make sure it is the same shape as the model results
-    lon   = np.copy(np.asarray(f.variables['longitude'][:,:]))                                                                                         #Read longitude from combined netCDF file to make sure it is the same shape as the model results
-    if tropT.shape != lat.shape or tropT.shape != lon.shape:
-      print('Model results file does not match file latitude or longitude shape!!!!')
-      print(lon.shape)
-      print(lat.shape)
-      print(object_id.shape)
-      print(btd.shape)
-      exit()
+    ny, nx = len(f.dimensions['Y']), len(f.dimensions['X'])
+    if tuple(tropT.shape) != (ny, nx):
+        raise RuntimeError('Tropopause array %s does not match the combined file grid (Y=%d, X=%d): %s'
+                           % (tropT.shape, ny, nx, nc_file))
     
-    if 'tropopause_temperature' in keys0 and rewrite == True:
+    if 'tropopause_temperature' in keys0 and rewrite:
         f['tropopause_temperature'][0, :, :] = tropT
+        f['tropopause_temperature'].contributing_files = files_used
+        if verbose:
+          print('GFS tropopause temperature data written to = ' + nc_file)
     else:
       #Declare variables
       if np.sum(np.isfinite(tropT)) > 0:
-        var_mod3 = f.createVariable('tropopause_temperature', 'f4', ('time', 'Y', 'X',), zlib = True, least_significant_digit = 2, complevel = 7)#, fill_value = Scaler._FillValue)
+        var_mod3 = f.createVariable('tropopause_temperature', 'f4', ('time', 'Y', 'X',), zlib = True, least_significant_digit = 2, complevel = 1)#, fill_value = Scaler._FillValue)
         var_mod3.set_auto_maskandscale( False )
         var_mod3.long_name          = "Temperature of the Tropopause Retrieved from GFS Interpolated and Smoothed onto Satellite Grid"
         var_mod3.standard_name      = "GFS Tropopause"
@@ -508,11 +525,12 @@ def append_combined_ncdf_with_gfs_trop_temp(nc_file, tropT, files_used = [], rew
         var_mod3.missing_value      = np.nan
         var_mod3.units              = 'K'
         var_mod3.coordinates        = 'longitude latitude time'
-        var_mod3[0, :, :]           = np.copy(tropT)
+        var_mod3[0, :, :]           = tropT
+        if verbose:
+          print('GFS tropopause temperature data written to = ' + nc_file)
+      else:
+        print('No tropopause data written to combined netCDF file ' + nc_file)
   
-    if verbose == True:
-      print('GFS tropopause temperature data written to = ' + nc_file)
-    
   return()
 
 def download_gfs_analysis_files(date_str1, date_str2,
@@ -563,7 +581,7 @@ def download_gfs_analysis_files(date_str1, date_str2,
         files = [(date1 + timedelta(hours = d)).strftime("%Y") + '/' + (date1 + timedelta(hours = d)).strftime("%Y%m%d") + '/gfs.0p25.' + (date1 + timedelta(hours = d)).strftime("%Y%m%d%H") + '.f000.grib2' for d in range(int((date2-date1).days*24 + ceil((date2-date1).seconds/3600.0))+1) if (3600*(date1 + timedelta(hours = d)).hour + 60*(date1 + timedelta(hours = d)).minute + (date1 + timedelta(hours = d)).second) % GFS_ANALYSIS_DT == 0]
         files = [f for f in files if not f.endswith('.idx')]
    #     download the data file(s)
-        if verbose == True:
+        if verbose:
             print('Downloading GFS files to extract tropopause temperatures.')
             print(files)
             print(os.path.realpath(outroot))
@@ -575,13 +593,13 @@ def download_gfs_analysis_files(date_str1, date_str2,
                 ofile = file
             
             outdir = os.path.join(outroot, (os.sep).join(re.split('/', os.path.dirname(file))))
-            if os.path.exists(os.path.join(outdir, ofile)) == False:
+            if not os.path.exists(os.path.join(outdir, ofile)):
                 #Old?                        
 #                response = requests.get("https://data.rda.ucar.edu/ds084.1/" + file)
                 #New path?
                 try:
 #                    response = requests.get("https://data.rda.ucar.edu/d084001/" + file)
-                    response = requests.get("https://data.gdex.ucar.edu/d084001/" + file)
+                    response = requests.get("https://data.gdex.ucar.edu/d084001/" + file, timeout=(10, 40))
                 except:
                     response = SimpleResponse2()
                 if verbose:
@@ -599,7 +617,7 @@ def download_gfs_analysis_files(date_str1, date_str2,
                     #New path?
                     try:
 #                        response = requests.get("https://data.rda.ucar.edu/d084001/" + file)
-                        response = requests.get("https://data.gdex.ucar.edu/d084001/" + file)
+                        response = requests.get("https://data.gdex.ucar.edu/d084001/" + file, timeout=(10, 40))
                     except:
                         response = SimpleResponse2()
                     if verbose:
@@ -655,7 +673,8 @@ def download_gfs_analysis_files(date_str1, date_str2,
             else:                
                download_gfs_analysis_files_from_gcloud('',  infile = infile)
                print('No GFS files found to calculate tropopause temperature')
-        
+
+ 
 def gfs_nearest_time(date, dt, ROUND = 'round'):
     '''
     Name:
@@ -768,6 +787,7 @@ def weighted_cold_bias(arr, radius, weight=0.1):
         return(sorted_vals[idx])  # Pick a colder value
     return(generic_filter(arr, func, size=2*radius+1, mode='wrap'))
 
+
 def extract_datetime_from_filename(filename, filetype):
     basename = os.path.basename(filename)
     if filetype == 'vis' or filetype == 'ir':
@@ -780,6 +800,7 @@ def extract_datetime_from_filename(filename, filetype):
         datestr = file_attr[5][:13]  # YYYYDOYHHMMSS
         doy = int(datestr[4:7])
         return datetime.strptime(f"{datestr[0:4]} {doy} {datestr[7:]}", "%Y %j %H%M%S")
+ 
     
 def main():
     run_write_gfs_trop_temp_to_combined_ncdf()
