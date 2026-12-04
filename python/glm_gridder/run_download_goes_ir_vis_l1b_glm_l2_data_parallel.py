@@ -178,10 +178,14 @@ def run_download_goes_ir_vis_l1b_glm_l2_data_parallel(date1        = None, date2
             exit()
     
     if verbose == True: print('Files downloaded to outroot ' + outroot)
-    date      = date1
-    date_list = [date + timedelta(hours = x) for x in range(int((date2-date1).days*24 + ceil((date2-date1).seconds/3600.0))+1)]                                             #Extract all dates between date1 and date2 based on hour of satellite scan
-    nloops    = len(date_list)
-    outroot0  = []
+    date       = date1
+#     date_list = [date + timedelta(hours = x) for x in range(int((date2-date1).days*24 + ceil((date2-date1).seconds/3600.0))+1)]                                             #Extract all dates between date1 and date2 based on hour of satellite scan
+    calc_date2 = date2 - timedelta(seconds=1) if date2 > date1 else date2                                                                                                   #Subtract 1 second so date 2 does not look in the next hourly GCP folder and hang
+    hour_diff  = int((calc_date2.replace(minute=0, second=0, microsecond=0) - date1.replace(minute=0, second=0, microsecond=0)).total_seconds() // 3600)                    #New hour_diff method ensures to grab just go into the last hour directory it was told to enter.
+    date_list  = [date + timedelta(hours=x) for x in range(hour_diff + 1)]
+ 
+    nloops     = len(date_list)
+    outroot0   = []
     for d in date_list:
         outroot0.append(os.path.join(outroot, d.strftime("%Y%m%d")))                                                                                                        #Store all output storage directories of the downloaded data
    

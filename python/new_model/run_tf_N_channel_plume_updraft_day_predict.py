@@ -586,21 +586,24 @@ def run_tf_N_channel_plume_updraft_day_predict(date1          = None, date2 = No
       else:
         date01 = datetime.strptime(date1, "%Y-%m-%d %H:%M:%S")
         date02 = datetime.strptime(date2, "%Y-%m-%d %H:%M:%S")
+        calc_date02 = date02 - timedelta(seconds=1) if date02 > date01 else date02
+        hour_diff = int((calc_date02.replace(minute=0, second=0, microsecond=0) - date01.replace(minute=0, second=0, microsecond=0)).total_seconds() // 3600)
+
         if essl and ('mtg' in sat.lower() or 'seviri' in sat.lower() or 'meteosat' in sat.lower() or 'msg' in sat.lower()):
           og_dir = sorted(list(set([
-              os.path.join(outroot,
+              os.path.join(outroot, 
                            (date01 + timedelta(hours=x)).strftime("%Y"),
                            (date01 + timedelta(hours=x)).strftime("%m"),
                            (date01 + timedelta(hours=x)).strftime("%d"))
-              for x in range(int((date02 - date01).days * 24 + ceil((date02 - date01).seconds / 3600.0)) + 1)
+              for x in range(hour_diff + 1)
           ])))
           d_strs = sorted(list(set([
               (date01 + timedelta(hours=x)).strftime("%Y%m%d")
-              for x in range(int((date02 - date01).days * 24 + ceil((date02 - date01).seconds / 3600.0)) + 1)
+              for x in range(hour_diff + 1)
           ])))
         else:
-          og_dir = sorted(list(set([os.path.join(outroot, (date01 + timedelta(hours = x)).strftime("%Y%m%d")) for x in range(int((date02-date01).days*24 + ceil((date02-date01).seconds/3600.0))+1)])))
-          d_strs = sorted(list(set([(date01 + timedelta(hours = x)).strftime("%Y%m%d") for x in range(int((date02-date01).days*24 + ceil((date02-date01).seconds/3600.0))+1)])))
+          og_dir = sorted(list(set([os.path.join(outroot, (date01 + timedelta(hours=x)).strftime("%Y%m%d")) for x in range(hour_diff + 1)])))
+          d_strs = sorted(list(set([(date01 + timedelta(hours=x)).strftime("%Y%m%d") for x in range(hour_diff + 1)]))) 
       if d_strs[-1] > date02.strftime("%Y%m%d"):
         og_dir = og_dir[:-1]
         d_strs = d_strs[:-1]
@@ -1501,22 +1504,26 @@ def run_tf_N_channel_plume_updraft_day_predict(date1          = None, date2 = No
     else:
       date01 = datetime.strptime(date1, "%Y-%m-%d %H:%M:%S")                                                                                                                #Year-month-day hour:minute:second of start time to download data
       date02 = datetime.strptime(date2, "%Y-%m-%d %H:%M:%S")                                                                                                                #Year-month-day hour:minute:second of start time to download data
+      calc_date02 = date02 - timedelta(seconds=1) if date02 > date01 else date02
+      hour_diff = int((calc_date02.replace(minute=0, second=0, microsecond=0) - 
+                       date01.replace(minute=0, second=0, microsecond=0)).total_seconds() // 3600)
+
       if essl and ('mtg' in sat.lower() or 'seviri' in sat.lower() or 'meteosat' in sat.lower() or 'msg' in sat.lower()):
         og_dir = sorted(list(set([
             os.path.join(outroot, 
                          (date01 + timedelta(hours=x)).strftime("%Y"),
                          (date01 + timedelta(hours=x)).strftime("%m"),
                          (date01 + timedelta(hours=x)).strftime("%d"))
-            for x in range(int((date02 - date01).days * 24 + ceil((date02 - date01).seconds / 3600.0)) + 1)
+            for x in range(hour_diff + 1)
         ])))
         d_strs = sorted(list(set([
             (date01 + timedelta(hours=x)).strftime("%Y%m%d")
-            for x in range(int((date02 - date01).days * 24 + ceil((date02 - date01).seconds / 3600.0)) + 1)
+            for x in range(hour_diff + 1)
         ])))
       else:
-        og_dir = sorted(list(set([os.path.join(outroot, (date01 + timedelta(hours = x)).strftime("%Y%m%d")) for x in range(int((date02-date01).days*24 + ceil((date02-date01).seconds/3600.0))+1)])))   #Extract all date hours between date1 and date2 based on hour of satellite scan
-        d_strs = sorted(list(set([(date01 + timedelta(hours = x)).strftime("%Y%m%d") for x in range(int((date02-date01).days*24 + ceil((date02-date01).seconds/3600.0))+1)]))) 
-
+        og_dir = sorted(list(set([os.path.join(outroot, (date01 + timedelta(hours=x)).strftime("%Y%m%d")) for x in range(hour_diff + 1)])))
+        d_strs = sorted(list(set([(date01 + timedelta(hours=x)).strftime("%Y%m%d") for x in range(hour_diff + 1)]))) 
+    
     if d_strs[-1] > date02.strftime("%Y%m%d"):
       og_dir = og_dir[:-1]      
       d_strs = d_strs[:-1]    
