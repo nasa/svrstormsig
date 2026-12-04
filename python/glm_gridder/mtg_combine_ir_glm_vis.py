@@ -8,10 +8,11 @@
 # Input:
 #     None.
 # Functions:
-#     extract_universal_vars : Extracts smoothed/resized GLM and resized IR data on VIS data grid
-#     mtg_combine_ir_glm_vis : Creates and write netCDF file that combines IR, VIS, and GLM data
+#     _chunk_of              : Chunk number from a BODY filename
+#     _collect_chunks        : Glob BODY chunks, optionally waiting for late arrivals
+#     mtg_combine_ir_glm_vis : Creates and writes the combined netCDF file
 # Output:
-#     Combined ir_vis_glm netCDF file. Also returns name and file path of combined netCDF file.
+#     Combined ir_vis_glm netCDF file. Returns (out_nc, Y dimension size).
 # Keywords:
 #     infile               : String keyword specifying MTG data filename and path
 #                            DEFAULT = '../../../mtg-data/20241029/data/W_XX-EUMETSAT-Darmstadt,IMG+SAT,MTI1+FCI-1C-RRAD-HRFI-FD--CHK-BODY---NC4E_C_EUMT_20241029140421_IDPFI_OPE_20241029140007_20241029140017_N__C_0085_0001.nc'
@@ -46,34 +47,695 @@
 #                            [x0, y0, x1, y1]
 #                            DEFAULT = [] -> write combined netCDF data for full scan region.
 #     glm_thread_info      : GLM data thread info within list. If list is empty, then just read GLM data. If not empty, wait for thread to finish.
+#     proj_cache           : Dictionary to cache projection file data so it is only read from disk once 
+#                            DEFAULT = None
+#     real_time            : BOOL. If True, poll for late-arriving BODY chunks before
+#                            loading (see wait_for_chunks). DEFAULT = False
+#     wait_for_chunks      : FLOAT seconds to wait for the full chunk set when
+#                            real_time is set. 0 disables waiting. DEFAULT = 60.0
 #     verbose              : BOOL keyword to specify whether or not to print verbose informational messages.
 #                            DEFAULT = True which implies to print verbose informational messages
 # Author and history:
 #     John W. Cooney           2024-12-19. (Taken from combine_ir_glm.py but applied to MTG)
+#                              2026-12-01. (Satpy/pyresample gridding. Helpers imported
+#                                           from the parallel module so the two paths
+#                                           cannot drift. Added real-time chunk-arrival
+#                                           guard: Satpy PADS missing FCI segments with
+#                                           NaN instead of failing, so a partial scan
+#                                           would otherwise reach the model silently.)
 #-
 
 ### Environment Setup ###
 # Package imports
-import numpy as np
-from netCDF4 import Dataset
-import cv2
-import glob
-import netCDF4
-import re
-import sys
 import os
+import sys
+import re
+import glob
 import time
 import datetime
 import warnings
-import scipy.ndimage as ndimage
+import gc
+
+import numpy as np
+import cv2
+import netCDF4
+from netCDF4 import Dataset
 import xarray as xr
-#from pyorbital import astronomy
-#sys.path.insert(1, '../')
+
+from collections import OrderedDict
+import hashlib
+from pyresample.geometry import AreaDefinition
+from suncalc import get_position
+
+from satpy import Scene, DataQuery
+
 from glm_gridder.dataScaler import DataScaler
 from glm_gridder.glm_data_processing import *
-from suncalc import get_position
-import cartopy.crs as ccrs
 
+# --------------------------------------------------------------------------------
+# FCI full-disk grid sizes, used ONLY to verify that satpy padded to the full disk.
+# Pixel size and extent are always DERIVED from the area, never hardcoded.
+# --------------------------------------------------------------------------------
+_FCI_FULL_DISK_N = {500: 22272, 1000: 11136, 2000: 5568}
+
+# key -> (satpy name, native resolution m, raw netCDF group, product, kind, label)
+_CH = {
+    'ir_105_hr' : ('ir_105',  1000, 'data/ir_105_hr/measured', 'HRFI',  'bt',  '10.5 um HRFI IR'),
+    'ir_105'    : ('ir_105',  2000, 'data/ir_105/measured',    'FDHSI', 'bt',  '10.5 um FDHSI IR'),
+    'wv_63'     : ('wv_63',   2000, 'data/wv_63/measured',     'FDHSI', 'bt',  '6.3 um WV'),
+    'ir_123'    : ('ir_123',  2000, 'data/ir_123/measured',    'FDHSI', 'bt',  '12.3 um dirty IR'),
+    'nir_13'    : ('nir_13',  1000, 'data/nir_13/measured',    'FDHSI', 'ref', '1.3 um cirrus'),
+    'nir_16'    : ('nir_16',  1000, 'data/nir_16/measured',    'FDHSI', 'ref', '1.6 um snow/ice'),
+    'vis_06_hr' : ('vis_06',   500, 'data/vis_06_hr/measured', 'HRFI',  'ref', '0.6 um HRFI VIS'),
+}
+
+# Satpy returns reflectance in PERCENT and ALREADY includes the sun-earth distance
+# correction. Verified: satpy/100 == mtg_get_ref_from_rad to float32 epsilon.
+_REF_SCALE = 1.0 / 100.0
+
+# Bounded LRU, per process. Archived runs process one grid, so a single entry gives
+# a 100% hit rate at minimum RAM. Sub-areas are cropped BEFORE get_lonlats() so the
+# full-disk 500 m lat/lon pair (~4 GB) is never materialised for a subset.
+_GEOM_CACHE           = OrderedDict()
+_GEOM_CACHE_MAX       = 1
+_LONLAT_CACHE_MAX_PIX = 100_000_000
+
+# On-disk lat/lon cache. Opt out with MTG_COMBINE_NO_DISK_CACHE=1 (this is open
+# source; not everyone wants us writing into their home directory).
+_USE_DISK_LATLON_CACHE = (os.environ.get('MTG_COMBINE_NO_DISK_CACHE', '0') != '1')
+_DISK_LATLON_CACHE_DIR = os.environ.get(
+    'MTG_COMBINE_CACHE_DIR',
+    os.path.join(os.path.expanduser('~'), '.cache', 'combine_ir_glm_vis'))
+
+_BOUNDS_BUFFER_DEG = 0.3                               # Pad xy_bounds before windowing
+
+_SECTOR_CHUNKS = {                                     # Same ranges as the old module
+    'q4': range(29, 41), 'q3': range(20, 31), 'q2': range(10, 22), 'q1': range(1, 14),
+    't3': range(26, 41), 't2': range(13, 28), 't1': range(1, 17),
+    'h2': range(20, 41), 'h1': range(1, 22),
+    'f' : range(1, 41),  'fd': range(1, 41),  'full': range(1, 41),
+}
+
+
+def _mod_window(lo, hi, limit, mod=128, align=1):
+    """
+    Expand [lo, hi] outward so the span is a multiple of `mod` AND `lo` is a
+    multiple of `align`.
+
+      1. Pad evenly on both sides.
+      2. Ran off the low edge  -> push the ENTIRE deficit onto hi.
+      3. Ran off the high edge -> push the ENTIRE overflow onto lo.
+      4. Shrink inward ONLY if the span cannot physically fit inside `limit`.
+      5. Slide (not shrink) so lo lands on a multiple of `align`.
+
+    `align` makes the window divide exactly at every COARSER resolution. With a
+    500 m master and 2 km channels align = 4, so rows//4 and cols//4 are exact and
+    slice-then-resize is mathematically identical to the old resize-then-slice.
+    Because mod (128) is a multiple of align (1, 2 or 4), sliding by a multiple of
+    `align` preserves span % mod == 0.
+    """
+    lo, hi, limit = int(lo), int(hi), int(limit)
+    align = max(int(align), 1)
+
+    if mod is None or mod <= 1:                        # Alignment only
+        lo, hi = max(lo, 0), min(hi, limit)
+        if align > 1:
+            lo -= lo % align
+            hi -= hi % align
+        return [int(lo), int(hi)]
+
+    if limit < mod:
+        hi = limit - (limit % align) if align > 1 else limit
+        return [0, int(hi)]
+
+    span = hi - lo
+    rem  = span % mod
+    if rem:
+        pad = mod - rem
+        lo -= pad // 2
+        hi += pad - pad // 2
+
+    if lo < 0:
+        hi += -lo
+        lo  = 0
+    if hi > limit:
+        lo -= (hi - limit)
+        hi  = limit
+    lo = max(lo, 0)
+
+    span = hi - lo
+    if span % mod:                                     # Cannot fit; shrink to largest multiple
+        span = (span // mod) * mod
+        hi   = lo + span
+
+    if align > 1 and (lo % align):                     # Slide onto an align boundary
+        shift = lo % align
+        if lo - shift >= 0:
+            lo -= shift
+            hi -= shift
+        else:
+            add = align - shift
+            lo += add
+            hi += add
+        if hi > limit:
+            over = ((hi - limit) + align - 1) // align * align
+            lo  -= over
+            hi  -= over
+
+    if hi <= lo or lo < 0 or hi > limit or ((hi - lo) % mod) or (lo % align):
+        raise RuntimeError(
+            '_mod_window could not produce a valid window: lo=%s hi=%s limit=%s '
+            'mod=%s align=%s. The requested domain is probably smaller than %s '
+            'pixels, or sits hard against the edge of the disk.'
+            % (lo, hi, limit, mod, align, mod))
+    return [int(lo), int(hi)]
+
+
+def _window_from_bounds(area, xy_bounds, n=101, buffer_deg=0.0):
+    """
+    (rows, cols) in the area's own index space bounding the lon/lat box.
+
+    Lattice is 101 per side, not 10: the geostationary-grid image of a lat/lon box
+    is CURVED, so sparse sampling under-covers the bulging edges by several pixels.
+    ~10k lookups, a few ms, ONCE per unique grid.
+    """
+    max_y, max_x = area.shape
+    lo_lon = xy_bounds[0] - buffer_deg
+    hi_lon = xy_bounds[2] + buffer_deg
+    lo_lat = max(xy_bounds[1] - buffer_deg, -89.9)     # clamp at the poles
+    hi_lat = min(xy_bounds[3] + buffer_deg,  89.9)
+
+    LON, LAT = np.meshgrid(np.linspace(lo_lon, hi_lon, n),
+                           np.linspace(lo_lat, hi_lat, n))
+
+    # NOTE: renamed get_array_indices_from_lonlat in newer pyresample.
+    if hasattr(area, 'get_array_indices_from_lonlat'):
+        cols, rows = area.get_array_indices_from_lonlat(LON.ravel(), LAT.ravel())
+    else:
+        cols, rows = area.get_xy_from_lonlat(LON.ravel(), LAT.ravel())
+
+    cmask = np.ma.getmaskarray(np.ma.asarray(cols))
+    rmask = np.ma.getmaskarray(np.ma.asarray(rows))
+    cols  = np.ma.getdata(cols).astype('f8')
+    rows  = np.ma.getdata(rows).astype('f8')
+
+    valid = (~cmask & ~rmask
+             & np.isfinite(cols) & np.isfinite(rows)
+             & (cols >= 0) & (cols < max_x)
+             & (rows >= 0) & (rows < max_y))
+    if not valid.any():
+        raise RuntimeError('xy_bounds ' + str(xy_bounds) +
+                           ' does not intersect the satellite grid.')
+
+    c0, c1 = int(np.floor(cols[valid].min())), int(np.ceil(cols[valid].max()))
+    r0, r1 = int(np.floor(rows[valid].min())), int(np.ceil(rows[valid].max()))
+    return ([max(r0, 0), min(r1, max_y)], [max(c0, 0), min(c1, max_x)])
+
+
+def _crop_area(area, rows, cols):
+    """
+    Sub-AreaDefinition for [rows[0]:rows[1], cols[0]:cols[1]].
+
+    SIGNED-dy SAFE. FCI areas are SOUTH-UP: area_extent is (x_ll, y_ll, x_ur, y_ur)
+    with y_ur < y_ll, so dy < 0 and pyresample's y(row) = y_ur - (row+0.5)*dy
+    INCREASES with row. The arithmetic below preserves that inversion, which is why
+    no flip is ever needed. Verified against the files:
+      rows [4066, 4195] of the 2 km disk -> sub extent (.., 2822000.0, .., 2564000.0)
+      lat[0, mid] = 24.3116  ->  lat[-1, mid] = 27.0343
+
+    Cropping BEFORE get_lonlats() is the difference between ~40 MB and ~4 GB for a
+    Spain-sized subset of the 500 m disk (and was the cause of the earlier segfault).
+    """
+    left, bottom, right, top = area.area_extent        # bottom = y_ll, top = y_ur
+    dx = (right - left) / area.width                   # > 0
+    dy = (top - bottom) / area.height                  # < 0 for FCI
+    ext = (left + cols[0] * dx,                        # x_ll
+           top  - rows[1] * dy,                        # y_ll
+           left + cols[1] * dx,                        # x_ur
+           top  - rows[0] * dy)                        # y_ur
+    return AreaDefinition(str(area.area_id) + '_sub', area.description, area.proj_id,
+                          area.crs, int(cols[1] - cols[0]), int(rows[1] - rows[0]), ext)
+
+
+def _bounds_from_area(area, mode='centers'):
+    """
+    Return (left, right, bottom, top) in metres for imager_projection.bounds.
+
+    'centers' reproduces the OLD proj_extent, which was nanmin/nanmax of the
+    PIXEL-CENTRE x1/y1 arrays. img_from_three_modalities2 parses bounds as
+    [left, right, bottom, top] and feeds it to imshow(extent=...), so that order
+    is what we write. Sign-safe against the inverted FCI y extent.
+    """
+    x_ll, y_ll, x_ur, y_ur = area.area_extent
+    dx = abs((x_ur - x_ll) / area.width)
+    dy = abs((y_ur - y_ll) / area.height)
+    xmin, xmax = min(x_ll, x_ur), max(x_ll, x_ur)
+    ymin, ymax = min(y_ll, y_ur), max(y_ll, y_ur)
+    if mode == 'edges':
+        return (xmin, xmax, ymin, ymax)
+    return (xmin + dx / 2.0, xmax - dx / 2.0,
+            ymin + dy / 2.0, ymax - dy / 2.0)
+
+
+def _scrub_offlimb(lon_s, lat_s, verbose=False):
+    """
+    pyresample returns +/-inf beyond the Earth's limb. nanmin/nanmax do NOT filter
+    inf, so it leaks into geospatial_*_max as "inf". Scrub BOTH arrays on the UNION
+    mask so lon/lat stay mutually consistent. (The old get_lat_lon_from_mtg2
+    replaced inf with nanmin, which silently relocated off-limb pixels to a real
+    position on the globe.)
+    """
+    bad = ~(np.isfinite(lon_s) & np.isfinite(lat_s))
+    if bad.any():
+        lon_s[bad] = np.nan
+        lat_s[bad] = np.nan
+        if verbose:
+            print('   Scrubbed %d off-limb lat/lon pixels (%.3f%%).'
+                  % (bad.sum(), 100.0 * bad.sum() / bad.size))
+    return lon_s, lat_s
+
+
+def _disk_latlon(sub_area, key_str, verbose=False):
+    """
+    Memory-mapped on-disk lat/lon cache (auto-generated; NOT the old curated
+    sat_projection_files). Atomic write so concurrent pool workers cannot corrupt
+    each other. Returned arrays may be READ-ONLY mmaps -- copy before mutating.
+    """
+    try:
+        os.makedirs(_DISK_LATLON_CACHE_DIR, exist_ok=True)
+    except Exception:
+        lon_s, lat_s = sub_area.get_lonlats()
+        return _scrub_offlimb(np.ascontiguousarray(lon_s, dtype=np.float32),
+                              np.ascontiguousarray(lat_s, dtype=np.float32),
+                              verbose=verbose)
+
+    tag  = hashlib.md5(key_str.encode()).hexdigest()[:16]
+    lonf = os.path.join(_DISK_LATLON_CACHE_DIR, 'lon_' + tag + '.npy')
+    latf = os.path.join(_DISK_LATLON_CACHE_DIR, 'lat_' + tag + '.npy')
+
+    if os.path.isfile(lonf) and os.path.isfile(latf):
+        try:
+            lon_m = np.load(lonf, mmap_mode='r')
+            lat_m = np.load(latf, mmap_mode='r')
+            if lon_m.shape == sub_area.shape and lat_m.shape == sub_area.shape:
+                return (lon_m, lat_m)
+        except Exception:
+            pass                                       # fall through and regenerate
+
+    lon_s, lat_s = sub_area.get_lonlats()
+    lon_s = np.ascontiguousarray(lon_s, dtype=np.float32)
+    lat_s = np.ascontiguousarray(lat_s, dtype=np.float32)
+    lon_s, lat_s = _scrub_offlimb(lon_s, lat_s, verbose=verbose)
+
+    pid = str(os.getpid())
+    try:                                               # atomic: tmp+pid -> os.replace
+        np.save(lonf + '.' + pid + '.tmp', lon_s)
+        np.save(latf + '.' + pid + '.tmp', lat_s)
+        os.replace(lonf + '.' + pid + '.tmp.npy', lonf)
+        os.replace(latf + '.' + pid + '.tmp.npy', latf)
+        if verbose:
+            print('   Wrote on-disk lat/lon cache: ' + os.path.basename(lonf))
+    except Exception as e:
+        if verbose:
+            print('   Could not write lat/lon cache (%s); continuing in memory.' % e)
+    return (lon_s, lat_s)
+
+
+def _check_full_disk(area, res_m):
+    """
+    Satpy's fci_l1c_nc reader pads missing chunks out to the full disk. VERIFIED:
+    12 of 41 chunks still yield (5568, 5568) at 2 km and (11136, 11136) at 1 km,
+    and pad_data=False is accepted but NOT honoured in satpy 0.59.0.
+
+    Full-disk padding is what makes the window indices (and therefore the cache key
+    and the x_inds/y_inds attributes) independent of which chunks were supplied.
+    If a future satpy stops padding, fail loudly rather than silently shifting the
+    grid under the ML model.
+    """
+    N = _FCI_FULL_DISK_N.get(int(res_m))
+    if N is None:
+        raise RuntimeError('No known FCI full-disk size for resolution %s m' % res_m)
+    if tuple(area.shape) != (N, N):
+        raise RuntimeError(
+            'Satpy returned a %s grid for %d m but the FCI full disk is (%d, %d). '
+            'This module assumes the reader pads missing chunks to the full disk so '
+            'that window indices are chunk-independent. Your satpy version appears '
+            'to behave differently -- please report this before using the output.'
+            % (tuple(area.shape), res_m, N, N))
+    return area
+
+
+# ================================================================================
+# Geometry resolution + caching
+# ================================================================================
+def _get_geometry(files, master_key, sat, domain_sector, xy_bounds, do_subset,
+                  mod_window, align, reader_kwargs, cache=None,
+                  verbose=True, profile=False):
+    """
+    Resolve (rows, cols, sub_area, lon, lat, fd_shape) for the MASTER grid.
+    rows/cols are full-disk indices; row 0 is SOUTH (see _crop_area).
+    """
+    if cache is None:
+        cache = _GEOM_CACHE
+
+    name, res_m, _grp, _prod, _kind, _lbl = _CH[master_key]
+    key = (sat, domain_sector, master_key, res_m,
+           tuple(xy_bounds) if do_subset else (),
+           _BOUNDS_BUFFER_DEG if do_subset else 0.0,
+           int(mod_window), int(align))
+
+    if key in cache:
+        cache.move_to_end(key)
+        rows, cols, sub_area, lon_s, lat_s, fd_shape = cache[key]
+        if lon_s is not None:
+            return rows, cols, sub_area, lon_s, lat_s, fd_shape
+    else:
+        if verbose:
+            print('New MTG grid detected. Resolving geometry with Satpy/pyresample...')
+        t_geo = time.time()
+        q   = DataQuery(name=name, resolution=res_m)
+        scn = Scene(filenames=files, reader='fci_l1c_nc',
+                    reader_kwargs=(reader_kwargs or None))
+        scn.load([q])
+        fd_area = _check_full_disk(scn[q].area, res_m)  # lazy; no pixel data touched
+
+        if do_subset:
+            rows, cols = _window_from_bounds(fd_area, xy_bounds, n=101,
+                                             buffer_deg=_BOUNDS_BUFFER_DEG)
+            r_in, c_in = list(rows), list(cols)
+            rows = _mod_window(rows[0], rows[1], fd_area.height, mod_window, align)
+            cols = _mod_window(cols[0], cols[1], fd_area.width,  mod_window, align)
+            if verbose and (rows[1] - rows[0] < r_in[1] - r_in[0] or
+                            cols[1] - cols[0] < c_in[1] - c_in[0]):
+                print('   WARNING: the requested domain was CROPPED to satisfy '
+                      'mod_window=%d.' % mod_window)
+                print('            rows %s -> %s   cols %s -> %s'
+                      % (r_in, rows, c_in, cols))
+                print('            Set mod_window=1 to keep the full domain (the UNet '
+                      'then needs its own padding).')
+        else:
+            rows = _mod_window(0, int(fd_area.height), fd_area.height, mod_window, align)
+            cols = _mod_window(0, int(fd_area.width),  fd_area.width,  mod_window, align)
+
+        sub_area = _crop_area(fd_area, rows, cols)
+        fd_shape = (int(fd_area.height), int(fd_area.width))
+        scn = fd_area = None
+        gc.collect()
+        cache[key] = (rows, cols, sub_area, None, None, fd_shape)
+        if profile:
+            print('   [profile] area/window resolve = %.2f sec' % (time.time() - t_geo))
+
+    rows, cols, sub_area, _, _, fd_shape = cache[key]
+
+    t_ll = time.time()
+    if _USE_DISK_LATLON_CACHE:
+        lon_s, lat_s = _disk_latlon(sub_area, repr(key), verbose=verbose)
+    else:
+        lon_s, lat_s = sub_area.get_lonlats()
+        lon_s = np.ascontiguousarray(lon_s, dtype=np.float32)
+        lat_s = np.ascontiguousarray(lat_s, dtype=np.float32)
+        lon_s, lat_s = _scrub_offlimb(lon_s, lat_s, verbose=verbose)
+    if profile:
+        print('   [profile] get_lonlats (%d px) = %.2f sec'
+              % (sub_area.size, time.time() - t_ll))
+
+    if sub_area.size <= _LONLAT_CACHE_MAX_PIX:
+        cache[key] = (rows, cols, sub_area, lon_s, lat_s, fd_shape)
+    while len(cache) > _GEOM_CACHE_MAX:
+        cache.popitem(last=False)
+    return rows, cols, sub_area, lon_s, lat_s, fd_shape
+
+
+# ================================================================================
+# Solar zenith angle
+# ================================================================================
+def _solar_zenith(date_obj, lon_arr, lat_arr, downsample=1, profile=False):
+    """
+    Solar zenith angle in RADIANS, same shape as lon_arr.
+
+    downsample == 1 reproduces the old behaviour exactly (default).
+
+    downsample > 1 samples a CORNER-CONSISTENT np.linspace lattice -- not lon[::s],
+    which spans only indices 0..s*floor(n/s) and therefore mis-registers the
+    interpolation by up to s pixels at the far edge -- computes the angle on
+    NaN-free coordinates so bilinear interpolation cannot smear NaN holes inward
+    from the limb, then restores the off-limb mask at full resolution.
+    """
+    t0 = time.time()
+    h, w = lon_arr.shape
+    bad  = ~(np.isfinite(lon_arr) & np.isfinite(lat_arr))
+
+    if downsample is None or downsample <= 1:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            zen = (np.radians(90.0)
+                   - get_position(date_obj, lon_arr, lat_arr)['altitude'])
+        zen = np.asarray(zen, dtype=np.float32)
+    else:
+        from scipy.interpolate import RegularGridInterpolator
+        kh = max(int(np.ceil(h / float(downsample))) + 1, 2)
+        kw = max(int(np.ceil(w / float(downsample))) + 1, 2)
+        ii = np.unique(np.linspace(0, h - 1, kh).round().astype(int))
+        jj = np.unique(np.linspace(0, w - 1, kw).round().astype(int))
+
+        lon_c = np.nan_to_num(np.asarray(lon_arr[np.ix_(ii, jj)], dtype='f8'))
+        lat_c = np.nan_to_num(np.asarray(lat_arr[np.ix_(ii, jj)], dtype='f8'))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            zen_c = (np.radians(90.0)
+                     - get_position(date_obj, lon_c, lat_c)['altitude'])
+
+        fn = RegularGridInterpolator((ii.astype('f8'), jj.astype('f8')),
+                                     np.asarray(zen_c, dtype='f8'),
+                                     method='linear', bounds_error=False,
+                                     fill_value=None)
+        gy, gx = np.meshgrid(np.arange(h, dtype='f8'),
+                             np.arange(w, dtype='f8'), indexing='ij')
+        zen = fn(np.stack((gy.ravel(), gx.ravel()), axis=-1)
+                 ).reshape(h, w).astype(np.float32)
+        gy = gx = None
+
+    zen[bad] = np.nan                                  # Off-limb stays off-limb
+    if profile:
+        print('   [profile] solar zenith (downsample=%s) = %.2f sec'
+              % (downsample, time.time() - t0))
+    return zen
+
+
+# ================================================================================
+# Data slicing
+# ================================================================================
+def _slice_and_match(arr, res_m, master_res_m, rows, cols, master_shape, label=''):
+    """
+    Slice a native-resolution channel to the master window, then resize to the
+    master shape with INTER_NEAREST (upscale OR downscale).
+
+    Deliberately does NOT use Scene.crop(). crop() rounds its window independently
+    per AreaDefinition, so a one-pixel disagreement between the 500 m, 1 km and
+    2 km crops stretches or shifts the BT field relative to the coordinates --
+    exactly the sub-pixel drift that would change every BT value feeding the UNet.
+    Deriving each window arithmetically from the master window guarantees the
+    slices are co-registered, and because the master window is a multiple of
+    `align` the division is exact.
+    """
+    scale = float(res_m) / float(master_res_m)         # >1 coarser, <1 finer
+
+    def _conv(v):
+        x = v / scale
+        if abs(x - round(x)) > 1e-9:
+            raise RuntimeError(
+                'Window index %d does not divide exactly at %d m for %s (scale=%s). '
+                'The _mod_window align argument was computed wrong.'
+                % (v, res_m, label, scale))
+        return int(round(x))
+
+    r0, r1 = _conv(rows[0]), _conv(rows[1])
+    c0, c1 = _conv(cols[0]), _conv(cols[1])
+
+    ny, nx = arr.shape
+    if r0 < 0 or c0 < 0 or r1 > ny or c1 > nx:
+        raise RuntimeError(
+            'Requested window [%d:%d, %d:%d] falls outside the loaded %s array %s.'
+            % (r0, r1, c0, c1, label, (ny, nx)))
+
+    sub = np.asarray(arr[r0:r1, c0:c1])
+    if sub.shape == tuple(master_shape):
+        return sub
+    return cv2.resize(sub, (int(master_shape[1]), int(master_shape[0])),
+                      interpolation=cv2.INTER_NEAREST)
+
+
+def _safe_scale(Scaler, data, label, verbose=True):
+    """
+    DataScaler.scaleData with an all-NaN guard.
+
+    scaleData() uses np.nanmin/np.nanmax, which return NaN for an all-NaN array.
+    That makes scale and offset NaN and silently writes a variable that unpacks to
+    garbage. Night-time sectors, and sectors entirely off-limb for a given channel,
+    can hit this.
+    """
+    arr = np.asarray(data)
+    if arr.size == 0 or not np.isfinite(arr).any():
+        if verbose:
+            print('   WARNING: %s is entirely NaN/empty; writing all fill values.' % label)
+        packed = np.full(arr.shape, Scaler._FillValue, dtype=Scaler.dtype)
+        return packed, np.float32(1.0), np.float32(0.0)
+    return Scaler.scaleData(arr)
+
+
+# ================================================================================
+# Plan / append validation
+# ================================================================================
+def _plan(out_nc, rewrite_nc, append_nc, wanted, verbose=True):
+    """
+    Decide the work BEFORE doing any of it. Without this, append_nc=True (the
+    default) re-ran the entire satpy load, resize and SZA computation on every call
+    even when every requested variable was already present.
+
+    Returns (mode, todo, ny, nx, file_inds); mode in {'create','append','done'}.
+    """
+    if (not os.path.isfile(out_nc)) or rewrite_nc:
+        return 'create', set(wanted), None, None, None
+
+    if not append_nc:
+        try:
+            with Dataset(out_nc, 'r') as d:
+                return 'done', set(), len(d.dimensions['Y']), len(d.dimensions['X']), None
+        except Exception as e:
+            print('Existing combined file unreadable (' + str(e) + '); rewriting it.')
+            return 'create', set(wanted), None, None, None
+
+    try:
+        with Dataset(out_nc, 'r') as d:
+            have   = set(d.variables.keys())
+            dims   = d.dimensions
+            legacy = ('IR_Y' in dims) or ('GLM_Y' in dims)
+            ny, nx = len(dims['Y']), len(dims['X'])
+            fx = list(np.atleast_1d(d.x_inds)) if 'x_inds' in d.ncattrs() else []
+            fy = list(np.atleast_1d(d.y_inds)) if 'y_inds' in d.ncattrs() else []
+            fx = [v for v in fx if not isinstance(v, str)]
+            fy = [v for v in fy if not isinstance(v, str)]
+    except Exception as e:
+        print('Existing combined file unreadable (' + str(e) + '); rewriting it.')
+        return 'create', set(wanted), None, None, None
+
+    if legacy:
+        print('Existing file uses the legacy non-universal layout; rewriting it.')
+        return 'create', set(wanted), None, None, None
+
+    todo = set(wanted) - have
+    if not todo:
+        if verbose:
+            print('All requested variables already in ' + os.path.basename(out_nc) +
+                  ' -- nothing to do.')
+        return 'done', set(), ny, nx, None
+
+    file_inds = None
+    if len(fx) == 2 and len(fy) == 2:
+        file_inds = ([int(fx[0]), int(fx[1])], [int(fy[0]), int(fy[1])])
+    return 'append', todo, ny, nx, file_inds
+
+
+def _validate_append_window(out_nc, rows, cols, computed_shape, ny_f, nx_f,
+                            file_inds, do_subset, strict=True):
+    """
+    On append, the window implied by the CURRENT keywords must match the window
+    already in the file. The old code FORCED the file's window, which made a
+    mismatch undetectable -- you could silently append a full-sector variable to a
+    Spain-subset file, or append to a file whose tropopause_temperature was
+    computed on a different grid.
+
+    rows -> x_inds (dim 0, Y), cols -> y_inds (dim 1, X). That is the OLD
+    convention, confirmed by your existing header: x_inds = 16553, 19625 spans
+    3072 = Y, and y_inds = 7364, 12228 spans 4864 = X.
+    """
+    problems = []
+    if tuple(computed_shape) != (int(ny_f), int(nx_f)):
+        problems.append('  array shape : file is (Y=%d, X=%d) but current keywords '
+                        'produce (Y=%d, X=%d)'
+                        % (ny_f, nx_f, computed_shape[0], computed_shape[1]))
+    if file_inds is not None:
+        if ([int(rows[0]), int(rows[1])] != list(file_inds[0]) or
+                [int(cols[0]), int(cols[1])] != list(file_inds[1])):
+            problems.append('  grid window: file has x_inds=%s y_inds=%s but current '
+                            'keywords produce x_inds=%s y_inds=%s'
+                            % (list(file_inds[0]), list(file_inds[1]),
+                               [int(rows[0]), int(rows[1])],
+                               [int(cols[0]), int(cols[1])]))
+    elif do_subset:
+        problems.append('  grid window: file was written for the FULL scan '
+                        '(x_inds = "") but xy_bounds is now set')
+
+    if not problems:
+        return
+
+    msg = ('Cannot append to ' + os.path.basename(out_nc) + ' -- the existing file '
+           'does not match the requested domain:\n' + '\n'.join(problems) +
+           '\nThe existing file was written with different xy_bounds (or a different '
+           'sector/geometry). Either re-run with the original xy_bounds, or set '
+           'rewrite_nc = True to regenerate from scratch.\n'
+           'NOTE: rewrite_nc = True also destroys any tropopause_temperature or '
+           'model-result variables already appended to this file.')
+    if strict:
+        raise RuntimeError(msg)
+    print('WARNING: ' + msg)
+
+
+def _chunk_of(f):
+    """Chunk number from a BODY filename (..._N__C_0043_0030.nc -> 30)."""
+    return int(re.split(r'_|-|,|\+|\.nc', os.path.basename(f))[-2])
+
+
+def _collect_chunks(fdir, satnum, fres, sector, fnum, chunk_set,
+                    wait_for_chunks=0.0, poll=2.0, verbose=True):
+    """
+    Glob the BODY chunk files for one repeat cycle; return (selected, all).
+
+    In FCI dissemination the TRAIL file is written AFTER the BODY chunks of its
+    repeat cycle, so by the time the wrapper sees the TRAIL the chunks are
+    normally all present. wait_for_chunks > 0 guards the residual race where the
+    TRAIL has landed but a chunk is still being written. This matters because
+    Satpy PADS missing segments with NaN rather than raising, so a partial scan
+    would reach the UNet looking like clear sky.
+
+    Accepts a short count if it is STABLE across consecutive polls -- the nominal
+    full-disk range is 40 chunks.
+    """
+    pat    = os.path.join(fdir, '*MTI%s*%s-%s-*-BODY-*_%s_*.nc'
+                          % (satnum, fres, sector, fnum))
+    target = len(chunk_set)
+    t_s    = time.time()
+    prev   = -1
+    stable = 0
+    sel    = []
+    allf   = []
+
+    while True:
+        allf = sorted(glob.glob(pat))
+        sel  = [f for f in allf if _chunk_of(f) in chunk_set]
+        n    = len(sel)
+        if n >= target:
+            return sel, allf
+        if wait_for_chunks <= 0 or (time.time() - t_s) >= wait_for_chunks:
+            break
+        if n == prev and n > 0:
+            stable += 1
+            if stable >= 2:                      # count settled; 40-of-41 is normal
+                break
+        else:
+            stable = 0
+            if verbose:
+                print('   Waiting for %s chunks: have %d of %d for repeat cycle %s...'
+                      % (fres, n, target, fnum))
+        prev = n
+        time.sleep(poll)
+
+    if verbose and len(sel) < target:
+        print('   NOTE: %d of %d %s chunks present for sector (Satpy pads missing '
+              'segments with NaN).' % (len(sel), target, fres))
+    return sel, allf
+
+    
 def mtg_combine_ir_glm_vis(infile               = os.path.join('..', '..', '..', 'mtg-data', '20241029', 'W_XX-EUMETSAT-Darmstadt,IMG+SAT,MTI1+FCI-1C-RRAD-HRFI-FD--CHK-TRAIL---NC4E_C_EUMT_20241029140421_IDPFI_OPE_20241029140007_20241029140017_N__C_0085_0001.nc'),
                            layered_dir          = os.path.join('..', '..', '..', 'mtg-data', 'combined_nc_dir', '20241029'), 
                            satellite            = 'MTG1',
@@ -90,790 +752,448 @@ def mtg_combine_ir_glm_vis(infile               = os.path.join('..', '..', '..',
                            in_bucket_name       = 'mtg-data', 
                            proj                 = None, 
                            xy_bounds            = [], 
-                           glm_thread_info      = [], 
+                           glm_thread_info      = [],
+                           proj_cache           = None,
+                           reader_kwargs        = None,
+                           mod_window           = 128,
+                           mod_full_disk        = False,
+                           bounds_from          = 'centers',
+                           sza_downsample       = 1,
+                           strict_append        = True,
+                           real_time            = False,
+                           wait_for_chunks      = 60.0,
+                           profile              = False,
                            verbose              = True):
     
-    glm_file = 'dfs'
-#    t00 = time.time()
-    infile      = os.path.realpath(infile)                                                                                                  #Create link to real path so compatible with Mac
-    layered_dir = os.path.realpath(layered_dir)                                                                                             #Create link to real path so compatible with Mac
-       
-    file_attr = re.split('_|-|,|\+', os.path.basename(infile))                                                                              #Split file name string to create output file name
-    sat0      = file_attr[6]
-    sat       = satellite.lower() 
-    sector    = file_attr[11]
-    fnum      = file_attr[-2]
-    fres      = file_attr[10]                                                                                                               #Extract file data resolution from the TRAIL files (HRFI = hi-res or FDHSI = normal-res)
+    t00 = time.time()
+
+    infile      = os.path.realpath(infile)
+    layered_dir = os.path.realpath(layered_dir)
+
+    # ---------------- filename metadata -------------------------------------------
+    file_attr = re.split(r'_|-|,|\+', os.path.basename(infile))
+    sat0      = file_attr[6]                           # 'MTI1' -> satellite_name
+    sat       = satellite.lower()
+    sector    = file_attr[11]                          # 'FD' -- used for the BODY glob
+    fnum      = file_attr[-2]                          # repeat cycle in day, e.g. '0043'
+    fres      = file_attr[10]                          # 'HRFI' or 'FDHSI'
     fdir      = os.path.dirname(infile)
-    files     = sorted(glob.glob(os.path.join(fdir, f'*MTI{satellite[-1]}*{fres}-{sector}-*-BODY-*_{fnum}_*.nc')))                          #Find the body files associated with the infile "Trail"
-    if fres != 'FDHSI' and (not no_write_irdiff or not no_write_cirrus or not no_write_snowice or not no_write_dirtyirdiff):
-        native_files = sorted(glob.glob(os.path.join(fdir, f'*MTI{satellite[-1]}*FDHSI-{sector}-*-BODY-*_{fnum}_*.nc')))                   #Find the body files associated with the infile "Trail"
-        if len(native_files) <= 0:
-            print('No FDHSI native resolution data files found???')
-            print(fdir)
-            print(f'*MTI{satellite[-1]}*FDHSI-{sector}-*-BODY-*_{fnum}_*.nc')
-            exit()
-        if len(native_files) != len(files):
-            print('Number of FDHSI native resolution data files do not match number of high resolution files found???')
-            print(f'Number of HRFI high resolution data files = {files}')
-            print(f'Number of FDHSI native resolution data files = {native_files}')
-            print(fdir)
-            print(f'*MTI{satellite[-1]}*{fres}-{sector}-*-BODY-*_{fnum}_*.nc')
-            print(f'*MTI{satellite[-1]}*FDHSI-{sector}-*-BODY-*_{fnum}_*.nc')
-            exit()
-
-    if sector == 'FD':
-        sector = 'F'
-
-    proc_lvl  = 'L' + file_attr[8].lower()
-    ins       = file_attr[7]
+    proc_lvl  = 'L' + file_attr[8].lower()             # '1C' -> 'L1c'
+    ins       = file_attr[7]                           # 'FCI'
     ds        = file_attr[23]
     de        = file_attr[24]
 
     ds0 = datetime.datetime.strptime(ds, "%Y%m%d%H%M%S")
     de0 = datetime.datetime.strptime(de, "%Y%m%d%H%M%S")
-    dc0 = ds0 + (de0 - ds0)/2.0
+    dc0 = ds0 + (de0 - ds0) / 2.0
+
+    dsec = domain_sector.lower()
+    if dsec not in _SECTOR_CHUNKS:
+        raise RuntimeError("Sector '%s' is not supported. Valid: %s"
+                           % (domain_sector, sorted(_SECTOR_CHUNKS)))
+    chunk_set = set(_SECTOR_CHUNKS[dsec])
+
+    out_nc = os.path.join(
+        layered_dir,
+        'OR_%s_%s_%s_COMBINED_s%s_e%s_c%s.nc'
+        % (ins, proc_lvl, domain_sector,
+           ds0.strftime("%Y%j%H%M%S0"), de0.strftime("%Y%j%H%M%S0"),
+           dc0.strftime("%Y%j%H%M%S0")))
+
+    do_subset = (len(xy_bounds) > 0)
+    if not universal_file and verbose:
+        print('NOTE: universal_file ignored; the universal (resampled) layout is '
+              'always written.')
+
+    wanted = set(['ir_brightness_temperature'])
     if not no_write_vis:
-        xyres = 0.5
+        wanted.add('visible_reflectance')
+    if (not no_write_vis) or (not no_write_cirrus) or (not no_write_snowice):
+        wanted.add('solar_zenith_angle')
+    if not no_write_irdiff:
+        wanted.add('ir_brightness_temperature_diff')
+    if not no_write_dirtyirdiff:
+        wanted.add('dirtyir_brightness_temperature_diff')
+    if not no_write_cirrus:
+        wanted.add('cirrus_reflectance')
+    if not no_write_snowice:
+        wanted.add('snowice_reflectance')
+    if not no_write_glm:
+        wanted.add('glm_flash_extent_density')
+
+    mode, todo, ny_f, nx_f, file_inds = _plan(out_nc, rewrite_nc, append_nc,
+                                              wanted, verbose=verbose)
+    if mode == 'done':
+        return (out_nc, ny_f)
+
+    need = {'ir'     : 'ir_brightness_temperature'           in todo,
+            'vis'    : 'visible_reflectance'                 in todo,
+            'zen'    : 'solar_zenith_angle'                  in todo,
+            'irdiff' : 'ir_brightness_temperature_diff'      in todo,
+            'dirtyir': 'dirtyir_brightness_temperature_diff' in todo,
+            'cirrus' : 'cirrus_reflectance'                  in todo,
+            'snowice': 'snowice_reflectance'                 in todo,
+            'glm'    : 'glm_flash_extent_density'            in todo}
+
+    if need['glm']:
+        raise RuntimeError(
+            'GLM/lightning is not implemented for MTG. fetch_glm_to_match_ir() '
+            'indexes _ir_dataset.variables["x"]/["y"], which do not exist in the '
+            'FCI data/<chan>/measured groups. Leave no_write_glm = True.')
+
+    os.makedirs(os.path.dirname(out_nc), exist_ok=True)
+
+    # ---------------- locate BODY chunk files -------------------------------------
+    hr_files, files = _collect_chunks(
+        fdir, satellite[-1], fres, sector, fnum, chunk_set,
+        wait_for_chunks=(wait_for_chunks if real_time else 0.0),
+        verbose=verbose)
+    if len(files) == 0:
+        raise RuntimeError('No %s BODY chunk files found in %s for repeat cycle %s'
+                           % (fres, fdir, fnum))
+    if len(hr_files) == 0:
+        raise RuntimeError('No %s chunks in range %s-%s found for sector %s in %s'
+                           % (fres, min(chunk_set), max(chunk_set), domain_sector, fdir))
+
+    # ---------------- which channels, from which product? -------------------------
+    need_keys = []
+    if not no_write_vis:
+        master_key = 'vis_06_hr'
+        if need['vis']:
+            need_keys.append('vis_06_hr')
+        if need['ir'] or need['irdiff'] or need['dirtyir']:
+            need_keys.append('ir_105_hr')
+        if need['irdiff']:
+            need_keys += ['wv_63', 'ir_105']
+        if need['dirtyir']:
+            need_keys += ['ir_123', 'ir_105']
+        if need['cirrus']:
+            need_keys.append('nir_13')
+        if need['snowice']:
+            need_keys.append('nir_16')
     else:
-        xyres = 1.0
-        
-    #File patterns to use if high resolution data
-    if domain_sector.lower() == 'q4':
-        file_patterns = np.arange(29, 41) # chunks 29-40
-    elif domain_sector.lower() == 'q3':
-        file_patterns = np.arange(20, 31) # chunks 20-30
-    elif domain_sector.lower() == 'q2':
-        file_patterns = np.arange(10, 22) # chunks 10-21
-    elif domain_sector.lower() == 'q1':
-        file_patterns = np.arange(1, 14) # chunks 01-13
-    elif domain_sector.lower() == 't3':
-        file_patterns = np.arange(26, 41) # chunks 26-40
-    elif domain_sector.lower() == 't2':
-        file_patterns = np.arange(13, 28) # chunks 13-27
-    elif domain_sector.lower() == 't1':
-        file_patterns = np.arange(1, 17) # chunks 01-16
-    elif domain_sector.lower() == 'h2':
-        file_patterns = np.arange(20, 41) # chunks 20-40
-    elif domain_sector.lower() == 'h1':
-        file_patterns = np.arange(1, 22) # chunks 01-21
-    elif domain_sector.lower() == 'f' or domain_sector.lower() == 'fd' or domain_sector.lower() == 'full':
-        file_patterns = ["*_????_00[0-3][0-9].nc", "*_????_0040.nc", "*_????_0041.nc"] # Full disc; chunks 01-40
-    else:
-        print(f"Sector '{domain_sector}' is not supported.")
-        exit()
-    
-            
-    out_nc = os.path.join(layered_dir, f'OR_{ins}_{proc_lvl}_{domain_sector}_COMBINED_s{ds0.strftime("%Y%j%H%M%S0")}_e{de0.strftime("%Y%j%H%M%S0")}_c{dc0.strftime("%Y%j%H%M%S0")}.nc')#Creates output file name and path for combined ir_glm_vis file
-    if (not os.path.isfile(out_nc) or rewrite_nc or append_nc):
-#        t0 = time.time()
-        os.makedirs(os.path.dirname(out_nc), exist_ok = True)                                                                               #Create output file path if does not already exist
-         
-#         # Track min/max indices for subsetting
-#         min_row, max_row = 22272, 0
-#         min_col, max_col = 22272, 0
-        
-        if no_write_vis:
-            shape = (5568, 5568)
-            bt = np.full(shape, np.nan)
-        else:
-            shape = (22272, 22272)
-      
-#         x = np.full(shape, np.nan)
-#         y = np.full(shape, np.nan)
- 
-        glm_raw_img = []
-        bt2         = []
-        bt3         = []
-        snowice_img = []
-        cirrus_img  = []
-        if not no_write_vis:
-            bt      = np.full((11136, 11136), np.nan)
-            vis_img = np.full(shape, np.nan)
-            if not no_write_snowice:
-                snowice_img = np.full((11136, 11136), np.nan)
-            if not no_write_cirrus:
-                cirrus_img = np.full((11136, 11136), np.nan)
-            
-        if not no_write_irdiff:
-            bt2 = np.full((5568, 5568), np.nan)
-        
-        if not no_write_dirtyirdiff:
-            bt3 = np.full((5568, 5568), np.nan)
-        
-        ### Dataset Creation ### 
-        for ff, file in enumerate(files):            
-            cont = True
-            if domain_sector.lower() != 'f':
-                chunk_num = int(re.split('_|-|,|\+|.nc', os.path.basename(file))[-2])
-                cont = chunk_num in file_patterns
-            if not cont:
-                continue
-                    
-            if no_write_vis:
-                with xr.open_dataset(file, group="data/ir_105/measured") as ir:
-                    # IR datasets        
-                    ir0 = np.asarray(ir['effective_radiance'].values[:, :])
-                    bt0 = mtg_get_ir_bt_from_rad(ir, ir0)
-                
-                    sr, sc = int(ir['start_position_row']) - 1, int(ir['start_position_column']) - 1
-                    er, ec = int(ir['end_position_row']), int(ir['end_position_column'])
-                    
-                    bt[sr:er, sc:ec] = bt0
-#                     min_row, max_row = min(min_row, sr), max(max_row, er)
-#                     min_col, max_col = min(min_col, sc), max(max_col, ec)
-                
-                    if not no_write_irdiff:
-                        with xr.open_dataset(file, group="data/wv_63/measured") as ir2:
-                            bt00 = mtg_get_ir_bt_from_rad(ir2, ir2['effective_radiance'].values)
-                            bt2[sr:er, sc:ec] = bt00 - bt0
+        master_key = 'ir_105'
+        if need['ir'] or need['irdiff'] or need['dirtyir']:
+            need_keys.append('ir_105')
+        if need['irdiff']:
+            need_keys.append('wv_63')
+        if need['dirtyir']:
+            need_keys.append('ir_123')
+        if need['cirrus']:
+            need_keys.append('nir_13')
+        if need['snowice']:
+            need_keys.append('nir_16')
+    need_keys = sorted(set(need_keys + [master_key]))
 
-                    if not no_write_dirtyirdiff:
-                        with xr.open_dataset(file, group="data/ir_123/measured") as ir2:
-                            bt00 = mtg_get_ir_bt_from_rad(ir2, ir2['effective_radiance'].values)
-                            bt3[sr:er, sc:ec] = bt00 - bt0
-            else:
-                with xr.open_dataset(file, group="data/vis_06_hr/measured") as vis, \
-                     xr.open_dataset(file, group="state/celestial") as sun:
-                    
-                    sr, sc = int(vis['start_position_row']) - 1, int(vis['start_position_column']) - 1
-                    er, ec = int(vis['end_position_row']), int(vis['end_position_column'])
-                    vis_img[sr:er, sc:ec] = mtg_get_ref_from_rad(vis, sun)                                                                  #Calculate reflectance from radiance
-         
-#                     min_row, max_row = min(min_row, sr), max(max_row, er)
-#                     min_col, max_col = min(min_col, sc), max(max_col, ec)
-         
-                    if not no_write_irdiff or not no_write_dirtyirdiff or not no_write_snowice or not no_write_cirrus:
-                        chunk_num2 = int(re.split('_|-|,|\+|.nc', os.path.basename(native_files[ff]))[-2])
-                        if chunk_num2 != chunk_num:
-                            raise ValueError(f"Chunk mismatch:\n{file}\n{native_files[ff]}")
-         
-                    if not no_write_irdiff or not no_write_dirtyirdiff:
-                        with xr.open_dataset(native_files[ff], group="data/ir_105/measured") as ir:
-                            bt0 = mtg_get_ir_bt_from_rad(ir, ir['effective_radiance'].values)
-         
-                    if not no_write_irdiff:
-                        with xr.open_dataset(native_files[ff], group="data/wv_63/measured") as ir2:
-                            bt00 = mtg_get_ir_bt_from_rad(ir2, ir2['effective_radiance'].values)
-                            sr2, sc2 = int(ir2['start_position_row']) - 1, int(ir2['start_position_column']) - 1
-                            er2, ec2 = int(ir2['end_position_row']), int(ir2['end_position_column'])
-                            bt2[sr2:er2, sc2:ec2] = bt00 - bt0
-         
-                    if not no_write_dirtyirdiff:
-                        with xr.open_dataset(native_files[ff], group="data/ir_123/measured") as ir2:
-                            bt00 = mtg_get_ir_bt_from_rad(ir2, ir2['effective_radiance'].values)
-                            sr2, sc2 = int(ir2['start_position_row']) - 1, int(ir2['start_position_column']) - 1
-                            er2, ec2 = int(ir2['end_position_row']), int(ir2['end_position_column'])
-                            bt3[sr2:er2, sc2:ec2] = bt00 - bt0
-         
-                    if not no_write_snowice:
-                        with xr.open_dataset(native_files[ff], group="data/nir_16/measured") as snowice:
-                            sr2, sc2 = int(snowice['start_position_row']) - 1, int(snowice['start_position_column']) - 1
-                            er2, ec2 = int(snowice['end_position_row']), int(snowice['end_position_column'])
-                            snowice_img[sr2:er2, sc2:ec2] = mtg_get_ref_from_rad(snowice, sun)
-         
-                    if not no_write_cirrus:
-                        with xr.open_dataset(native_files[ff], group="data/nir_13/measured") as cirrus:
-                            sr2, sc2 = int(cirrus['start_position_row']) - 1, int(cirrus['start_position_column']) - 1
-                            er2, ec2 = int(cirrus['end_position_row']), int(cirrus['end_position_column'])
-                            cirrus_img[sr2:er2, sc2:ec2] = mtg_get_ref_from_rad(cirrus, sun)
-                    
-                    with xr.open_dataset(file, group="data/ir_105_hr/measured") as ir:
-                        sr2, sc2 = int(ir['start_position_row']) - 1, int(ir['start_position_column']) - 1
-                        er2, ec2 = int(ir['end_position_row']), int(ir['end_position_column'])
-                        bt[sr2:er2, sc2:ec2] = mtg_get_ir_bt_from_rad(ir, ir['effective_radiance'].values[:, :])                            #Calculate IR Temperatures (K)
-        
-        if not no_write_vis:
-            bt = upscale_img_to_fit(bt, vis_img)
-            if not no_write_irdiff:
-                bt2 = upscale_img_to_fit(bt2, vis_img)            
-            if not no_write_dirtyirdiff:
-                bt3 = upscale_img_to_fit(bt3, vis_img)            
-            if not no_write_snowice:
-                snowice_img = upscale_img_to_fit(snowice_img, vis_img)            
-            if not no_write_cirrus:
-                cirrus_img = upscale_img_to_fit(cirrus_img, vis_img)            
-            
-        # Vis datasets 
-        if not no_write_vis:
-            ### VIS Data to reflectance ###      
-            pat_proj = '_vis_'
-#            xyres    = 0#vis.spatial_resolution   #STOP here to provide resolution
-        else:
-            vis_img  = bt*0.0
-            pat_proj = '_ir_'
-#            xyres    = 0#ir.spatial_resolution    #STOP here to provide resolution
-              
-#         t0 = time.time()
-        ### NetCDF File Creation ###      
-        # file declaration      
-        if verbose: print('Writing combined VIS/IR/GLM output netCDF ' + out_nc)
-        Scaler = DataScaler( nbytes = 4, signed = True )                                                                                      #Extract data scaling and offset ability for np.int32
-        yesman = False
-        if os.path.isfile(out_nc) and append_nc and not rewrite_nc:
-            try:
-              f = netCDF4.Dataset(out_nc,'a', format='NETCDF4')                                                                               #'a' stands for append (write netCDF file of combined datasets)        
-              yesman = True
-            except:
-              print('File existed but was corrupted so am rewriting it.')
-                
-        if yesman:
-            x_inds  = list(f.x_inds)
-            y_inds  = list(f.y_inds)
-            lon_arr = np.asarray(f.variables['longitude'])
-            keys0   = f.variables.keys()
-            keys1   = list(keys0)
-            if ('solar_zenith_angle' not in keys0) and (not no_write_vis or not no_write_cirrus or not no_write_snowice):
+    want_products = set(_CH[k][3] for k in need_keys)
+    scene_files   = list(hr_files)
+    if 'FDHSI' in want_products and fres != 'FDHSI':
+        nat, _ = _collect_chunks(
+            fdir, satellite[-1], 'FDHSI', sector, fnum, chunk_set,
+            wait_for_chunks=(wait_for_chunks if real_time else 0.0),
+            verbose=verbose)
+        if len(nat) == 0:
+            raise RuntimeError(
+                'FDHSI native-resolution chunks are required for the requested '
+                'channels but none were found in %s for repeat cycle %s.' % (fdir, fnum))
+        if len(nat) != len(hr_files) and verbose:
+            print('   WARNING: %d HRFI chunks but %d FDHSI chunks in sector %s. '
+                  'Satpy pads missing segments, so the affected rows will be NaN.'
+                  % (len(hr_files), len(nat), domain_sector))
+        scene_files += nat
+    if 'HRFI' in want_products and fres != 'HRFI':
+        raise RuntimeError('HRFI channels requested but infile is a %s TRAIL file.' % fres)
 
-#                 date   = netCDF4.num2date( ir.variables['time'][:], ir.variables['time'].units)                                             #Read in date
-#                 date   = datetime.datetime(date.year, date.month, date.day, hour=date.hour, minute=date.minute, second=date.second, tzinfo=datetime.timezone.utc)
-                dd   = xr.open_dataset(files[0], decode_times = False)
-                date = datetime.datetime.strptime(dd.attrs['time_coverage_start'], "%Y%m%d%H%M%S")
-                date = datetime.datetime(date.year, date.month, date.day, hour=date.hour, minute=date.minute, second=date.second, tzinfo=datetime.timezone.utc)
-                lat_arr = np.asarray(f.variables['latitude'])
-                with warnings.catch_warnings():
-                  warnings.simplefilter("ignore", category=RuntimeWarning)
-                  zen    = np.radians(90.0)-get_position(date, lon_arr, lat_arr)['altitude']
-                  coszen = np.cos(zen)
-            elif ('solar_zenith_angle' in keys0) and (not no_write_vis or not no_write_cirrus or not no_write_snowice):
-                zen    = np.asarray(f.variables['solar_zenith_angle'])[0, :, :]
-                coszen = np.cos(np.deg2rad(zen))
-        else:
-            keys0 = {}
-            keys1 = list(keys0)
-            f = netCDF4.Dataset(out_nc,'w', format='NETCDF4')                                                                               #'w' stands for write (write netCDF file of combined datasets)
-            
-            # latitude and longitude definition
-            x_inds = []
-            y_inds = []
- #           t0 = time.time()
-            data = xr.open_dataset(files[0], group="data")
-            proj_img = data.variables['mtg_geos_projection']
-            
-            # Data info
-            proj_dir  = os.path.join(os.path.dirname(os.path.dirname(os.getcwd())), 'data', 'sat_projection_files')
-            proj_file = os.path.join(proj_dir, sat + '_satellite' + pat_proj + 'full_scan_projections.nc')
-            scan_mode = 'full'
-            if len(xy_bounds) > 0 and not universal_file:
-                print('Not set up to write subset domains if universal file is not set!!!')
-                exit()
-            if len(xy_bounds) > 0:
-                if not os.path.exists(proj_file):
-                    print('Satellite projection file for the specified indices not found????')
-                    print(proj_file)
-                    exit()
-                with Dataset(proj_file, 'r') as scan_proj_dataset:
-                    x_inds, y_inds, proj_extent_new, og_shape, lat_arr, lon_arr = get_lat_lon_subset_inds(scan_proj_dataset, xy_bounds, return_lats = True, satellite = sat, use_native_ir = no_write_vis, scan_mode = scan_mode, verbose = verbose)
-#                print('Time to return subset inds = ' + str(time.time() - t0) + 'sec')
-                
-                if lon_arr.shape != og_shape or lat_arr.shape != og_shape:
-                    print('Indexing of file shapes do not match raw data file shapes???')
-                    print('Original shape for subset indices = ' + str(og_shape))
-                    print('Raw data longitude array shape = ' + str(lon_arr.shape))
-                    print('Raw data latitude array shape = ' + str(lat_arr.shape))
-                    exit()
-            else:
-                with Dataset(proj_file, 'r') as scan_proj_dataset:
-                    x_inds, y_inds, proj_extent, og_shape, lat_arr, lon_arr = get_lat_lon_subset_inds(scan_proj_dataset, [], return_lats = True, verbose = verbose)
+    master_name, master_res, _g, _p, _k, _l = _CH[master_key]
 
-            data.close()
-            data = None
-#             print('Lon/lat extraction = ' + str(time.time() - t0) + 'sec')
-            ### Normalize VIS Data by solar zenith angle ###
-            dd    = xr.open_dataset(files[0], decode_times = False)
-            date = datetime.datetime.strptime(dd.attrs['time_coverage_start'], "%Y%m%d%H%M%S")
-            date = datetime.datetime(date.year, date.month, date.day, hour=date.hour, minute=date.minute, second=date.second, tzinfo=datetime.timezone.utc)
-            if len(xy_bounds) > 0:
-                lon_arr = lon_arr[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]
-                lat_arr = lat_arr[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]
+    # align: the window must divide exactly at every COARSER resolution we slice.
+    align = 1
+    for k in need_keys:
+        r = _CH[k][1]
+        if r > master_res:
+            align = max(align, int(round(r / float(master_res))))
 
-#            print('Calculating solar zenith angle')
-#            t0 = time.time()
-            
-            with warnings.catch_warnings():
-              warnings.simplefilter("ignore", category=RuntimeWarning)
-              zen   = np.radians(90.0)-get_position(date, lon_arr, lat_arr)['altitude']
-              coszen = np.cos(zen)
+    mw = int(mod_window) if (do_subset or mod_full_disk) else 1
 
-            # dimension declaration
-            f.createDimension('Y',     lon_arr.shape[0])
-            f.createDimension('X',     lat_arr.shape[1])
-            if not universal_file:
-                f.createDimension('IR_Y',   ir_raw_img.shape[0])
-                f.createDimension('IR_X',   ir_raw_img.shape[1])
-                # Define GLM images      
-                if not no_write_glm:
-                    if verbose:
-                        print('Waiting for gridded GLM data file')
-                    while not os.path.isfile(glm_file):
-                        time.sleep(0.50)                                                                                                    #Wait until file exists, then load it as numpy array as soon as it does
-                    with Dataset(glm_file, "r", "NETCDF4") as glm_data:                                                                     #Read GLM data file
-                        glm_raw_img, rect = fetch_glm_to_match_ir(ir, glm_data, _rect_color='r', _label='M1')      
-#                        glm_raw_img, rect = fetch_glm_to_match_ir(ir, glm_data, _rect_color='r', _label='M2')      
-                    f.createDimension('GLM_Y', glm_raw_img.shape[0])
-                    f.createDimension('GLM_X', glm_raw_img.shape[1])
-            f.createDimension('time',      1)
-            
-            # variable declaration for output file
-            var_lon  = f.createVariable('longitude', 'f4', ('Y','X',), zlib = True, least_significant_digit = 3)
-            var_lon.long_name     = 'longitude -180 to 180 degrees east'
-            var_lon.standard_name = 'longitude'
-            var_lon.units         = 'degrees_east'
-      
-            var_lat  = f.createVariable('latitude', 'f4', ('Y', 'X',), zlib = True, least_significant_digit = 3)
-            var_lat.long_name     = 'latitude -90 to 90 degrees north'
-            var_lat.standard_name = 'latitude'
-            var_lat.units         = 'degrees_north'
-            
-            var_t    = f.createVariable('time', np.float64, ('time',))
-            var_t.long_name       = dd.variables['time'].attrs['long_name']
-            var_t.standard_name   = dd.variables['time'].attrs['standard_name']
-            var_t.units           = dd.variables['time'].attrs['units']
-        if not no_write_vis:
-            if 'visible_reflectance' not in keys0:
-                var_vis  = f.createVariable('visible_reflectance', np.int32, ('time', 'Y', 'X',), zlib = True, fill_value = Scaler._FillValue)
-                var_vis.set_auto_maskandscale( False )
-                var_vis.long_name     = 'Visible Reflectance Normalized by Solar Zenith Angle'
-                var_vis.standard_name = 'Visible_Reflectance'
-                var_vis.units         = 'reflectance_normalized_by_solar_zenith_angle'
-                var_vis.coordinates   = 'longitude latitude time'
-            if 'solar_zenith_angle' not in keys0:
-                var_zen  = f.createVariable('solar_zenith_angle', np.int32, ('time', 'Y', 'X',), zlib = True, fill_value = Scaler._FillValue, least_significant_digit = 2)
-                var_zen.set_auto_maskandscale( False )
-                var_zen.long_name     = 'Solar Zenith Angle'
-                var_zen.standard_name = 'solar_zenith_angle'
-                var_zen.units         = 'degrees'
-        if len(keys0) <= 0:
-            image_projection = f.createVariable('imager_projection', np.int32, zlib = True)        
-            image_projection.long_name                      = proj_img.attrs['long_name']
-            image_projection.satellite_name                 = sat0
-            image_projection.grid_mapping_name              = proj_img.attrs['grid_mapping_name']
-            image_projection.perspective_point_height       = proj_img.attrs['perspective_point_height']
-            image_projection.semi_major_axis                = proj_img.attrs['semi_major_axis']
-            image_projection.semi_minor_axis                = proj_img.attrs['semi_minor_axis']
-            image_projection.inverse_flattening             = proj_img.attrs['inverse_flattening']
-            image_projection.latitude_of_projection_origin  = proj_img.attrs['latitude_of_projection_origin']
-            image_projection.longitude_of_projection_origin = proj_img.attrs['longitude_of_projection_origin']
-            image_projection.sweep_angle_axis               = proj_img.attrs['sweep_angle_axis']
-            proj4_string = (
-                f"+proj=geos +lon_0={proj_img.attrs['longitude_of_projection_origin']} +h={proj_img.attrs['perspective_point_height']} "
-                f"+sweep={proj_img.attrs['sweep_angle_axis']} +a={proj_img.attrs['semi_major_axis']} +b={proj_img.attrs['semi_minor_axis']} +rf={proj_img.attrs['inverse_flattening']} "
-                "+ellps=GRS80"
-            )
-                    
-            # NetCDF File Description
-            f.Conventions = 'CF-1.8'                                                                                                        #Write netCDF conventions attribute
-            if os.path.isfile(glm_file) and not no_write_glm: 
-                if not universal_file:
-                    f.description = "This file combines unscaled IR data, Visible data, and GLM data into one NetCDF file. The VIS data is normalized by the solar zenith angle. The GLM data is resampled onto the IR grid using glmtools for files ±2.5 min from VIS/IR analysis time. x_inds show 0th dimension min and max indices of subsetting region. y_inds show 1st dimension."
-                else:
-                    f.description = "This file combines unscaled IR data, Visible data, and GLM data into one NetCDF file. The VIS data is on its original grid but is normalized by the solar zenith angle. The GLM data is resampled onto the IR grid using glmtools for files ±2.5 min from VIS/IR analysis time. The IR and GLM data are then upscaled onto the VIS grid using cv2.resize with interpolation set as cv2.INTER_NEAREST. Lastly, the GLM data is smoothed by ndimage.gaussian_filter(glm_data, sigma=1.0, order=0). x_inds show 0th dimension min and max indices of subsetting region. y_inds show 1st dimension."
-            else:
-                f.description = "This file combines unscaled IR data and Visible data but no GLM data into one NetCDF file. The VIS data is normalized by the solar zenith angle. x_inds show 0th dimension min and max indices of subsetting region. y_inds show 1st dimension."
-            
-            f.geospatial_lat_min  = str(np.nanmin(lat_arr))                                                                                 #Write min latitude as global variable
-            f.geospatial_lat_max  = str(np.nanmax(lat_arr))                                                                                 #Write max latitude as global variable
-            f.geospatial_lon_min  = str(np.nanmin(lon_arr))                                                                                 #Write min longitude as global variable
-            f.geospatial_lon_max  = str(np.nanmax(lon_arr))                                                                                 #Write max longitude as global variable
-    
-            f.x_inds  = x_inds                                                                                                              #Write min latitude as global variable
-            f.y_inds  = y_inds                                                                                                              #Write max latitude as global variable
-            f.spatial_resolution = str(xyres).format(".2f") + 'km at nadir'                                                                 #Write satellite spatial resolution to the file
-            f.proj4_string       = proj4_string
-            
-            if len(xy_bounds) > 0:
-                image_projection.bounds = str(proj_extent_new[0]) + ',' + str(proj_extent_new[1]) + ',' + str(proj_extent_new[2]) + ',' + str(proj_extent_new[3])
-            else:
-                image_projection.bounds = str(proj_extent[0]) + ',' + str(proj_extent[1]) + ',' + str(proj_extent[2]) + ',' + str(proj_extent[3])
-            image_projection.bounds_units = 'm'
-       
-        if not universal_file:
-            var_ir   = f.createVariable('ir_brightness_temperature', np.int32, ('time', 'IR_Y', 'IR_X',), zlib = True, fill_value = Scaler._FillValue)
-            var_ir.set_auto_maskandscale( False )
-            pat  = ''
-            pat2 = ''
-            if not no_write_glm:
-                var_glm   = f.createVariable('glm_flash_extent_density', np.int32, ('time', 'GLM_Y', 'GLM_X',), zlib = True, fill_value = Scaler._FillValue, least_significant_digit = 4)    
-                var_glm.set_auto_maskandscale( False )
-                long_name = str('Flash extent density within +/- 2.5 min of time variable' + pat + pat2)
-                var_glm.long_name     = long_name
-                var_glm.standard_name = 'Flash_extent_density'
-                var_glm.units         = 'Count per nominal 3136 microradian^2 pixel per 1.0 min'
-                var_glm.coordinates   = 'longitude latitude time'
-            if not no_write_irdiff: 
-                var_ir2   = f.createVariable('ir_brightness_temperature_diff', np.int32, ('time', 'IR_Y', 'IR_X',), zlib = True, fill_value = Scaler._FillValue, least_significant_digit = 4)    
-                var_ir2.set_auto_maskandscale( False )
-                var_ir2.long_name      = '6.3 - 10.5 micron Infrared Brightness Temperature Image' + pat
-                var_ir2.standard_name  = 'IR_brightness_temperature_difference'
-                var_ir2.units          = 'kelvin'
-                var_ir2.coordinates    = 'longitude latitude time'
-        else:
-            if not no_write_vis:
-                pat  = ' resampled onto HRFI data grid'
-            else:
-                pat  = ' resampled onto FDHSI data grid'
-            pat2 = ''
-            if 'ir_brightness_temperature' not in keys0:
-                var_ir   = f.createVariable('ir_brightness_temperature', np.int32, ('time', 'Y', 'X',), zlib = True, fill_value = Scaler._FillValue)
-                var_ir.set_auto_maskandscale( False )
-            if not no_write_irdiff and 'ir_brightness_temperature_diff' not in keys0: 
-                var_ir2   = f.createVariable('ir_brightness_temperature_diff', np.int32, ('time', 'Y', 'X',), zlib = True, fill_value = Scaler._FillValue, least_significant_digit = 4)    
-                var_ir2.set_auto_maskandscale( False )
-                var_ir2.long_name      = '6.3 - 10.5 micron Infrared Brightness Temperature Image' + pat
-                var_ir2.standard_name  = 'IR_brightness_temperature_difference'
-                var_ir2.units          = 'kelvin'
-                var_ir2.coordinates    = 'longitude latitude time'
-            if not no_write_cirrus and 'cirrus_reflectance' not in keys0: 
-                var_cirrus   = f.createVariable('cirrus_reflectance', np.int32, ('time', 'Y', 'X',), zlib = True, fill_value = Scaler._FillValue, least_significant_digit = 4)    
-                var_cirrus.set_auto_maskandscale( False )
-                var_cirrus.long_name      = '1.3 micron Near-Infrared Reflectance Image' + pat
-                var_cirrus.standard_name  = 'Cirrus_Band_Reflectance'
-                var_cirrus.units          = 'reflectance_normalized_by_solar_zenith_angle'
-                var_cirrus.coordinates    = 'longitude latitude time'
-            if not no_write_snowice and 'snowice_reflectance' not in keys0: 
-                var_snowice   = f.createVariable('snowice_reflectance', np.int32, ('time', 'Y', 'X',), zlib = True, fill_value = Scaler._FillValue, least_significant_digit = 4)    
-                var_snowice.set_auto_maskandscale( False )
-                var_snowice.long_name      = '1.6 micron Near-Infrared Reflectance Image' + pat
-                var_snowice.standard_name  = 'Snow_Ice_Band_Reflectance'
-                var_snowice.units          = 'reflectance_normalized_by_solar_zenith_angle'
-                var_snowice.coordinates    = 'longitude latitude time'
-            if not no_write_dirtyirdiff and 'dirtyir_brightness_temperature_diff' not in keys0: 
-                var_ir3   = f.createVariable('dirtyir_brightness_temperature_diff', np.int32, ('time', 'Y', 'X',), zlib = True, fill_value = Scaler._FillValue, least_significant_digit = 4)    
-                var_ir3.set_auto_maskandscale( False )
-                var_ir3.long_name      = '12.3 - 10.5 micron Dirty Infrared Brightness Temperature Difference Image' + pat
-                var_ir3.standard_name  = 'Dirty_IR_brightness_temperature_difference'
-                var_ir3.units          = 'kelvin'
-                var_ir3.coordinates    = 'longitude latitude time'
-            if not no_write_glm and 'glm_flash_extent_density' not in keys0:
-                pat2 = ' and then smoothed using Gaussian filter'
-                long_name = str('Flash extent density within +/- 2.5 min of time variable' + pat + pat2)
-                var_glm  = f.createVariable('glm_flash_extent_density', np.int32, ('time', 'Y', 'X',), zlib = True, fill_value = Scaler._FillValue, least_significant_digit = 4)
-                var_glm.long_name     = long_name
-                var_glm.standard_name = 'Flash_extent_density'
-                var_glm.units         = 'Count per nominal 3136 microradian^2 pixel per 1.0 min'
-                var_glm.coordinates   = 'longitude latitude time'
-                if verbose:
-                    print('Waiting for gridded GLM data file')
-                mod_check = 0
-                if len(glm_thread_info) > 0:
-                    glm_thread_info[0].join()
-                
-                with Dataset(glm_file, "r", "NETCDF4") as glm_data:                                                                         #Read GLM data file
-                    glm_raw_img, rect = fetch_glm_to_match_ir(ir, glm_data, _rect_color='r', _label='M1')      
-            else:
-               glm_raw_img = []    
-            
-            with warnings.catch_warnings():
-              warnings.simplefilter("ignore", category=RuntimeWarning)
-              if len(xy_bounds) > 0:
- #                 zen     = zen[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]
-                  bt      = bt[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]
-                  vis_img = vis_img[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]
-                  if len(glm_raw_img) > 0:
-                      glm_raw_img = glm_raw_img[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]
-                  if len(bt2) > 0:
-                      bt2 = bt2[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]
-                  if len(cirrus_img) > 0:
-                      cirrus_img = cirrus_img[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]/coszen                          #Calculate reflectance by normalizing by solar zenith angle
-                  if len(snowice_img) > 0:
-                      snowice_img = snowice_img[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]/coszen                        #Calculate reflectance by normalizing by solar zenith angle
-                  if len(bt3) > 0:
-                      bt3 = bt3[np.min(x_inds):np.max(x_inds), np.min(y_inds):np.max(y_inds)]
-              else:
-                  if len(cirrus_img) > 0:
-#                      print(np.max(cirrus_img))
-                      cirrus_img  = cirrus_img/coszen                                                                                       #Calculate reflectance by normalizing by solar zenith angle
-                  if len(snowice_img) > 0:
-#                      print(np.max(snowice_img))
-                      snowice_img = snowice_img/coszen                                                                                      #Calculate reflectance by normalizing by solar zenith angle
-        if not no_write_vis and 'visible_reflectance' not in keys1:
-            with warnings.catch_warnings():
-              warnings.simplefilter("ignore", category=RuntimeWarning)
-              vis_img = vis_img/coszen                                                                                                      #Calculate reflectance by normalizing by solar zenith angle
-            vis_img[vis_img > 2] = 2                                                                                                        #Set maximum visible reflectance normalized by solar zenith angle to be 2
-            vis_img[vis_img < 0] = 0                                                                                                        #Set minimum visible reflectance normalized by solar zenith angle to be 0
-        if 'ir_brightness_temperature' not in keys0:    
-            var_ir.long_name      = 'Infrared Brightness Temperature Image' + pat
-            var_ir.standard_name  = 'IR_brightness_temperature'
-            var_ir.units          = 'kelvin'
-            var_ir.coordinates    = 'longitude latitude time'
-        # variable assignment
-        if len(keys0) <= 0:
-            var_lon[:]  = np.asarray(lon_arr)
-            var_lat[:]  = np.asarray(lat_arr)
-            var_t[:]    = netCDF4.date2num(date, dd.variables['time'].attrs['units'])
-        bt      = np.copy(np.asarray(bt))
-        rm_inds = ((bt < 163.0) | (np.isnan(bt)) | (bt > 500.0))
-        if not no_write_irdiff and 'ir_brightness_temperature_diff' not in keys1: 
-            bt2 = np.copy(np.asarray(bt2))
-            bt2[rm_inds]   = -500.0                                                                                                         #Remove likely untrue values by setting them to -500 K
-#            bt2[bt < 163.0]   = -500.0                                                                                                     #Remove NaN values by setting them to -500 K
-#            bt2[np.isnan(bt)] = -500.0                                                                                                     #Remove NaN values by setting them to -500 K
-        if not no_write_dirtyirdiff and 'dirtyir_brightness_temperature_diff' not in keys1: 
-            bt3 = np.copy(np.asarray(bt3))
-            bt3[rm_inds]   = 500.0                                                                                                          #Remove likely untrue values by setting them to -500 K
-#            bt2[np.isnan(bt)] = -500.0                                                                                                     #Remove NaN values by setting them to -500 K
-        if 'ir_brightness_temperature' not in keys1:
-            bt[rm_inds]   = np.nan                                                                                                            #Remove likely untrue values by setting them to 500 K
-#            bt[rm_inds]   = 500.0                                                                                                            #Remove likely untrue values by setting them to 500 K
-#            bt[np.isnan(bt)] = 500.0                                                                                                       #Remove NaN values by setting them to 500 K
-#            t0 = time.time()
-            data, scale_ir, offset_ir = Scaler.scaleData(bt)                                                                                #Extract data, scale factor and offsets that is scaled from Float to short
-            var_ir[0, :, :]   = data
-        if not no_write_vis and 'visible_reflectance' not in keys1:
-            data, scale_vis, offset_vis = Scaler.scaleData(np.copy(np.asarray(vis_img)))                                                    #Extract data, scale factor and offsets that is scaled from Float to short
-            var_vis[0, :, :]  = data
-            var_vis.add_offset    = offset_vis
-            var_vis.scale_factor  = scale_vis
-            vis.close()
-            if 'solar_zenith_angle' not in keys1:
-                data, scale_zen, offset_zen = Scaler.scaleData(np.copy(np.asarray(np.rad2deg(zen))))                                        #Extract data, scale factor and offsets that is scaled from Float to short
-                var_zen[0, :, :]  = data
-                var_zen.add_offset    = offset_zen
-                var_zen.scale_factor  = scale_zen
-        elif not no_write_vis:
-            vis.close()
-        if not no_write_glm and 'glm_flash_extent_density' not in keys1:
-            data, scale_glm, offset_glm = Scaler.scaleData(glm_raw_img)
-            var_glm[0, :, :]     = data    
-            var_glm.add_offset   = offset_glm
-            var_glm.scale_factor = scale_glm
-        if not no_write_irdiff and 'ir_brightness_temperature_diff' not in keys1: 
-            data, scale_ir2, offset_ir2 = Scaler.scaleData(bt2)
-            var_ir2[0, :, :]     = data    
-            var_ir2.add_offset   = offset_ir2
-            var_ir2.scale_factor = scale_ir2
-        if not no_write_dirtyirdiff and 'dirtyir_brightness_temperature_diff' not in keys1: 
-            data, scale_ir3, offset_ir3 = Scaler.scaleData(bt3)
-            var_ir3[0, :, :]     = data    
-            var_ir3.add_offset   = offset_ir3
-            var_ir3.scale_factor = scale_ir3
-        if not no_write_cirrus and 'cirrus_reflectance' not in keys1: 
-            data, scale_cirrus, offset_cirrus = Scaler.scaleData(cirrus_img)
-            var_cirrus[0, :, :]     = data    
-            var_cirrus.add_offset   = offset_cirrus
-            var_cirrus.scale_factor = scale_cirrus
-        if not no_write_snowice and 'snowice_reflectance' not in keys1: 
-            data, scale_snowice, offset_snowice = Scaler.scaleData(snowice_img)
-            var_snowice[0, :, :]     = data    
-            var_snowice.add_offset   = offset_snowice
-            var_snowice.scale_factor = scale_snowice
-#        print('Time to scale and offset the data = '+ str(time.time() -t0) + 'sec')
-        if 'ir_brightness_temperature' not in keys1:
-            var_ir.add_offset     = offset_ir
-            var_ir.scale_factor   = scale_ir
+    # ---------------- geometry (cache persists across scans in serial) ------------
+    rows, cols, sub_area, lon_s, lat_s, fd_shape = _get_geometry(
+        scene_files, master_key, sat, domain_sector, xy_bounds, do_subset,
+        mw, align, reader_kwargs, cache=proj_cache, verbose=verbose, profile=profile)
 
+    master_shape = (rows[1] - rows[0], cols[1] - cols[0])
+    if lon_s.shape != master_shape:
+        raise RuntimeError('lat/lon shape %s != window shape %s'
+                           % (lon_s.shape, master_shape))
 
-        shape_arr = lon_arr.shape[0]
-#        t0 = time.time()
-        f.close()                                                                                                                           #Close output netCDF file
-        ir     = None
-        vis    = None
-        f      = None
-        zen    = None
-        coszen = None
-#        print('Files closed = ' + str(time.time() - t0) + 'sec')
-#        if verbose == True: print('Combined model input written to netCDF file')
-#        print('Time to run = ' + str(time.time() - t00) + 'sec')
-    else:
-        with Dataset(out_nc, 'r') as combined_data:
-            shape_arr = len(combined_data.dimensions['Y'])                                                                                  #Read Y dimension size directly instead of loading the full longitude array
-    return(out_nc, shape_arr)    
-    
+    if mode == 'append':
+        _validate_append_window(out_nc, rows, cols, master_shape, ny_f, nx_f,
+                                file_inds, do_subset, strict=strict_append)
 
-def mtg_get_ir_bt_from_rad(_ir_dataset, radiance):
-    # Load variables
-    wavenumber = _ir_dataset.variables['radiance_to_bt_conversion_coefficient_wavenumber'].values.astype(np.float32)
-    a = _ir_dataset.variables['radiance_to_bt_conversion_coefficient_a'].values.astype(np.float32)
-    b = _ir_dataset.variables['radiance_to_bt_conversion_coefficient_b'].values.astype(np.float32)
-    c1 = _ir_dataset.variables['radiance_to_bt_conversion_constant_c1'].values.astype(np.float32)
-    c2 = _ir_dataset.variables['radiance_to_bt_conversion_constant_c2'].values.astype(np.float32)
-    
-    
-    # Calculate brightness temperature
+    # ---------------- load + slice channel data -----------------------------------
+    t_load = time.time()
+    scn = Scene(filenames=scene_files, reader='fci_l1c_nc',
+                reader_kwargs=(reader_kwargs or None))
+    scn.load([DataQuery(name=_CH[k][0], resolution=_CH[k][1]) for k in need_keys])
+
+    def _grab(key):
+        name, res_m, _grp, _prod, kind, label = _CH[key]
+        q   = DataQuery(name=name, resolution=res_m)
+        _check_full_disk(scn[q].area, res_m)
+        arr = np.asarray(scn[q].values, dtype=np.float32)
+        if kind == 'ref':
+            arr = arr * np.float32(_REF_SCALE)     # satpy % -> fraction; d^2 already applied
+        return _slice_and_match(arr, res_m, master_res, rows, cols,
+                                master_shape, label=label)
+
+    # BTDs are differenced at NATIVE 2 km and only then resampled, exactly as before.
+    bt_native_2km = None
+    if need['irdiff'] or need['dirtyir']:
+        q = DataQuery(name='ir_105', resolution=2000)
+        _check_full_disk(scn[q].area, 2000)
+        bt_native_2km = np.asarray(scn[q].values, dtype=np.float32)
+
+   
+    need_bt_for_mask = need['irdiff'] or need['dirtyir']                                  # bt is needed for the BTD bad-pixel mask even when it is not itself written.
+    bt = (_grab('ir_105_hr' if not no_write_vis else 'ir_105')
+          if (need['ir'] or need_bt_for_mask) else [])
+    vis_img = _grab('vis_06_hr') if need['vis'] else []
+
+    bt2 = bt3 = cirrus_img = snowice_img = []
+    if need['irdiff']:
+        q = DataQuery(name='wv_63', resolution=2000)
+        d = np.asarray(scn[q].values, dtype=np.float32) - bt_native_2km
+        bt2 = _slice_and_match(d, 2000, master_res, rows, cols, master_shape,
+                               label='6.3-10.5 BTD')
+        d = None
+    if need['dirtyir']:
+        q = DataQuery(name='ir_123', resolution=2000)
+        d = np.asarray(scn[q].values, dtype=np.float32) - bt_native_2km
+        bt3 = _slice_and_match(d, 2000, master_res, rows, cols, master_shape,
+                               label='12.3-10.5 BTD')
+        d = None
+    bt_native_2km = None
+    if need['cirrus']:
+        cirrus_img = _grab('nir_13')
+    if need['snowice']:
+        snowice_img = _grab('nir_16')
+
+    scn = None
+    gc.collect()
+    if profile:
+        print('   [profile] satpy load + slice = %.2f sec' % (time.time() - t_load))
+
+    if verbose and len(bt) > 0:
+        frac = float((~np.isfinite(bt)).sum()) / bt.size
+        if frac > 0.98:
+            print('   WARNING: %.1f%% of the IR window is NaN. Either the chunk range '
+                  'for sector %s does not cover xy_bounds %s, or chunks were still '
+                  'arriving (real_time=%s, wait_for_chunks=%s).'
+                  % (100 * frac, domain_sector, xy_bounds, real_time, wait_for_chunks))
+
+    # ---------------- time (old method: time_coverage_start of files[0]) ----------
+    with xr.open_dataset(files[0], decode_times=False) as dd:
+        date = datetime.datetime.strptime(dd.attrs['time_coverage_start'], "%Y%m%d%H%M%S")
+        t_units = dd['time'].attrs.get('units', 'seconds since 2000-01-01 00:00:00.0')
+        t_long  = dd['time'].attrs.get('long_name',
+                                       'UTC time at which the geometric metadata are calculated.')
+        t_std   = dd['time'].attrs.get('standard_name', 'time')
+    date = date.replace(tzinfo=datetime.timezone.utc)
+
+    # ---------------- projection attributes (from the RAW file, as before) --------
+    with xr.open_dataset(files[0], group='data') as dgrp:
+        pa = dict(dgrp['mtg_geos_projection'].attrs)
+
+    # ---------------- solar zenith + reflectance normalisation --------------------
+    zen = coszen = None
+    if need['zen'] or need['vis'] or need['cirrus'] or need['snowice']:
+        zen    = _solar_zenith(date, lon_s, lat_s, downsample=sza_downsample,
+                               profile=profile)
+        coszen = np.cos(zen).astype(np.float32)
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
-        nom = wavenumber*c2
-        denom = a * np.log(1 + (c1 * wavenumber ** np.float32(3.))/radiance)
-        bt = (nom/denom) - (b/a)
+        if need['vis']:
+            vis_img = vis_img / coszen
+            vis_img = np.clip(vis_img, 0, 2)       # == the old 2-line mask; NaNs kept
+        if need['cirrus'] and len(cirrus_img) > 0:
+            cirrus_img = cirrus_img / coszen
+        if need['snowice'] and len(snowice_img) > 0:
+            snowice_img = snowice_img / coszen
+    coszen = None
 
-    return(bt)
-
-def mtg_get_ref_from_rad(_vis_dataset, sun):
-    # Extract variables from the dataset
-    radiance = np.asarray(_vis_dataset.variables['effective_radiance']).astype(np.float32)  # mW·m-2·sr-1·(cm-1)-1
-    solar_irradiance = np.asarray(_vis_dataset.variables['channel_effective_solar_irradiance']).astype(np.float32)  # mW·m-2·(cm-1)-1 at 1 AU
-    earth_sun_distance = np.asarray(sun.variables['earth_sun_distance'])  # km
-#     if self.is_iqt:
-#         middle_time_diff = (self.observation_end_time - self.observation_start_time) / 2
-#         utc_date = self.observation_start_time + middle_time_diff
-#         sun_earth_distance = sun_earth_distance_correction(utc_date)
-#         logger.info(f"The value sun_earth_distance is set to {sun_earth_distance} AU.")
-#     else:
-#         sun_earth_distance = np.nanmean(
-#             self._get_aux_data_lut_vector("earth_sun_distance")) / 149597870.7  # [AU]
-    sun_earth_distance = np.nanmean(earth_sun_distance)/ 149597870.7 # AU
-    
-    # Calculate the Bidirectional Reflectance Factor (BRF) for each pixel
-    ref_img = radiance * np.float32(np.pi) * np.float32(sun_earth_distance) ** np.float32(2) / solar_irradiance
-
-    return(ref_img)
-
-def get_lat_lon_from_mtg(dataset, x, y, extract_proj_coordinates = False, verbose = True):
-    lat_rad_1d  = np.asarray(y)
-    lon_rad_1d  = np.asarray(x)
-    
-    x1          = (lon_rad_1d * dataset.variables['mtg_geos_projection'].attrs['perspective_point_height']).astype('float64')
-    y1          = (lat_rad_1d * dataset.variables['mtg_geos_projection'].attrs['perspective_point_height']).astype('float64')
-    proj_extent = (np.min(x1), np.max(x1), np.min(y1), np.max(y1))
-    proj_img    = dataset.variables['mtg_geos_projection']
-
-    # Define the image extent
-    lon_origin = proj_img.attrs['longitude_of_projection_origin']
-    H          = proj_img.attrs['perspective_point_height']+proj_img.attrs['semi_major_axis']
-    r_eq       = proj_img.attrs['semi_major_axis']
-    r_pol      = proj_img.attrs['semi_minor_axis']
-    # create meshgrid filled with radian angles
-#     lon_rad,lat_rad = np.meshgrid(lon_rad_1d,lat_rad_1d)
-    lon_rad = lon_rad_1d
-    lat_rad = lat_rad_1d 
-#     a_var = np.power(np.sin(lon_rad),2.0) + 
-#     (np.power(np.cos(lon_rad),2.0)*
-#     (np.power(np.cos(lat_rad),2.0)+(((np.square(r_eq))/(np.square(r_pol)))*np.power(np.sin(lat_rad),2.0))))
-    
-    # Use vectorized operations and reuse intermediate variables
-    sin_lon_rad = np.sin(lon_rad)
-    cos_lon_rad = np.cos(lon_rad)
-    cos_lat_rad = np.cos(lat_rad)
-    sin_lat_rad = np.sin(lat_rad)
-
-    # Calculating terms that are reused multiple times
-    r_eq_sq = r_eq ** 2
-    r_pol_sq = r_pol ** 2
-    sin_lat_sq = sin_lat_rad ** 2
-    cos_lat_sq = cos_lat_rad ** 2
-
-    a_var = (sin_lon_rad ** 2 + cos_lon_rad ** 2 * (cos_lat_sq + (r_eq_sq / r_pol_sq) * sin_lat_sq))
-    b_var = -2.0 * H * cos_lon_rad * cos_lat_rad
-    c_var = np.square(H) - r_eq_sq
-
-    
-    r_s  = (-1.0*b_var - np.sqrt((b_var**2)-(4.0*a_var*c_var)))/(2.0*a_var)
- #   r_s   = (-1.0*b_var - np.sqrt(np.square(b_var)-(4.0*a_var*c_var)))/(2.0*a_var)
- #   print(np.max(abs(r_s - r_s2)))
-
-    s_x = r_s * cos_lon_rad * cos_lat_rad
-    s_y = -r_s * sin_lon_rad
-    s_z = r_s * cos_lon_rad * sin_lat_rad
-
-    lat_arr = np.degrees(np.arctan((r_eq_sq * s_z) / (r_pol_sq * np.sqrt(np.square(H - s_x) + np.square(s_y)))))
-    lon_arr = lon_origin - np.degrees(np.arctan(s_y / (H - s_x)))
-
-#     if verbose == True:
-#       print('Longitude bounds = ' + str(np.nanmin(lon_arr)) + ', ' + str(np.nanmax(lon_arr)))
-#       print('Latitude bounds = ' + str(np.nanmin(lat_arr)) + ', ' + str(np.nanmax(lat_arr)))
-
-    if extract_proj_coordinates:
-        return(lon_arr, lat_arr, proj_img, proj_extent, x1, y1)    
+    # ---------------- bad-BT masking (identical thresholds to the old module) -----
+    if len(bt) > 0:
+        bt = np.asarray(bt, dtype=np.float32)
+        rm = ((bt < 163.0) | (~np.isfinite(bt)) | (bt > 500.0))
+        bt[rm] = np.nan
     else:
-        return(lon_arr, lat_arr, proj_img, proj_extent)
+        rm = None
+    if len(bt2) > 0 and rm is not None:
+        bt2 = np.asarray(bt2, dtype=np.float32); bt2[rm] = -500.0
+    if len(bt3) > 0 and rm is not None:
+        bt3 = np.asarray(bt3, dtype=np.float32); bt3[rm] = 500.0
+    rm = None
 
+    assert (len(bt) == 0) or bt.shape == master_shape
+    if do_subset and mw > 1:
+        assert (master_shape[0] % mw == 0) and (master_shape[1] % mw == 0), master_shape
 
-def get_lat_lon_from_mtg2(dataset, x, y, extract_proj_coordinates = False, verbose = True):
-    lat_rad_1d  = np.asarray(y)
-    lon_rad_1d  = np.asarray(x)
-    proj_info   = dataset.variables['mtg_geos_projection']
-    x1          = (lon_rad_1d * dataset.variables['mtg_geos_projection'].attrs['perspective_point_height']).astype('float64')
-    y1          = (lat_rad_1d * dataset.variables['mtg_geos_projection'].attrs['perspective_point_height']).astype('float64')
-    proj_extent = (np.min(x1), np.max(x1), np.min(y1), np.max(y1))
-#     proj_img    = _vis_dataset.variables['goes_imager_projection']
-#     lat_rad_1d  = lat_rad_1d*proj_info.perspective_point_height
-#     lon_rad_1d  = lon_rad_1d*proj_info.perspective_point_height
-    lat_rad_1d  = y1
-    lon_rad_1d  = x1
+    # mmap-backed lat/lon may be read-only, so copy before writing to netCDF.
+    lon_clean = np.ascontiguousarray(lon_s, dtype=np.float32)
+    lat_clean = np.ascontiguousarray(lat_s, dtype=np.float32)
+
+    # ================================ write ======================================
+    t_write = time.time()
+    Scaler  = DataScaler(nbytes=4, signed=True)
+    xyres   = 0.5 if not no_write_vis else 2.0
+    pat     = (' resampled onto HRFI data grid' if not no_write_vis
+               else ' resampled onto FDHSI data grid')
+
+    if verbose:
+        print('Writing combined VIS/IR output netCDF ' + out_nc)
+
+    f = None
     try:
-#         print('first try...', end='')
-        globe = ccrs.Globe(semimajor_axis=proj_info.attrs['semi_major_axis'],
-                           semiminor_axis=proj_info.attrs['semi_minor_axis'],
-                           inverse_flattening=proj_info.attrs['inverse_flattening'])
-        geos = ccrs.Geostationary(central_longitude=proj_info.attrs['longitude_of_projection_origin'], 
-                                  satellite_height=proj_info.attrs['perspective_point_height'],
-                                  sweep_axis=proj_info.attrs['sweep_angle_axis'],
-                                  globe=globe)
-    
-    except:
-#         print('second try')
-        globe = ccrs.Globe(semimajor_axis=proj_info.attrs['semi_major_axis'][0],
-                       semiminor_axis=proj_info.attrs['semi_minor_axis'][0],
-                       inverse_flattening=proj_info.attrs['inverse_flattening'][0])
-        geos = ccrs.Geostationary(central_longitude=proj_info.attrs['longitude_of_projection_origin'][0], 
-                                  satellite_height=proj_info.attrs['perspective_point_height'][0],
-                                  sweep_axis=proj_info.attrs['sweep_angle_axis'],
-                                  globe=globe)   
-   
-    a = ccrs.PlateCarree().transform_points(geos, lon_rad_1d, lat_rad_1d)
-    lons, lats, _ = a[:,:,0], a[:,:,1], a[:,:,2]
-    lats[np.isinf(lats)] = np.nanmin(lats)
-    lons[np.isinf(lons)] = np.nanmin(lons)
-    print('Longitude bounds = ' + str(np.nanmin(lons)) + ', ' + str(np.nanmax(lons)))
-    print('Latitude bounds = ' + str(np.nanmin(lats)) + ', ' + str(np.nanmax(lats)))
+        f = netCDF4.Dataset(out_nc, 'a' if mode == 'append' else 'w', format='NETCDF4')
+        keys1 = list(f.variables.keys())
 
-#     if verbose == True:
-#         print('Longitude bounds = ' + str(np.nanmin(lons)) + ', ' + str(np.nanmax(lons)))
-#         print('Latitude bounds = ' + str(np.nanmin(lats)) + ', ' + str(np.nanmax(lats)))
-    if extract_proj_coordinates:
-        return(lons, lats, proj_info, proj_extent, x1, y1)    
-    else:
-        return(lons, lats, proj_info, proj_extent)
+        if mode == 'create':
+            f.createDimension('Y',    lon_clean.shape[0])
+            f.createDimension('X',    lon_clean.shape[1])
+            f.createDimension('time', 1)
 
-def upscale_img_to_fit(_small_img, _large_img):
-    #   upscales a _small_img to the dimensions of _large_img
-    
-    return(cv2.resize(_small_img, (_large_img.shape[1], _large_img.shape[0]), interpolation=cv2.INTER_NEAREST))
+            v = f.createVariable('longitude', 'f4', ('Y', 'X',), zlib=True,
+                                 complevel=1, least_significant_digit=3)
+            v.long_name, v.standard_name, v.units = \
+                'longitude -180 to 180 degrees east', 'longitude', 'degrees_east'
+            v[:, :] = lon_clean
+
+            v = f.createVariable('latitude', 'f4', ('Y', 'X',), zlib=True,
+                                 complevel=1, least_significant_digit=3)
+            v.long_name, v.standard_name, v.units = \
+                'latitude -90 to 90 degrees north', 'latitude', 'degrees_north'
+            v[:, :] = lat_clean
+
+            vt = f.createVariable('time', np.float64, ('time',))
+            vt.long_name, vt.standard_name, vt.units = t_long, t_std, t_units
+            vt[:] = netCDF4.date2num(date.replace(tzinfo=None), t_units)
+
+            ip = f.createVariable('imager_projection', np.int32, zlib=True)
+            ip.long_name                      = pa['long_name']
+            ip.satellite_name                 = sat0
+            ip.grid_mapping_name              = pa['grid_mapping_name']
+            ip.perspective_point_height       = pa['perspective_point_height']
+            ip.semi_major_axis                = pa['semi_major_axis']
+            ip.semi_minor_axis                = pa['semi_minor_axis']
+            ip.inverse_flattening             = pa['inverse_flattening']
+            ip.latitude_of_projection_origin  = pa['latitude_of_projection_origin']
+            ip.longitude_of_projection_origin = pa['longitude_of_projection_origin']
+            ip.sweep_angle_axis               = pa['sweep_angle_axis']
+            bl, br, bb, bt_ = _bounds_from_area(sub_area, mode=bounds_from)
+            ip.bounds       = '%s,%s,%s,%s' % (bl, br, bb, bt_)
+            ip.bounds_units = 'm'
+
+            f.proj4_string = (
+                '+proj=geos +lon_0=%s +h=%s +sweep=%s +a=%s +b=%s +rf=%s +ellps=GRS80'
+                % (pa['longitude_of_projection_origin'],
+                   pa['perspective_point_height'], pa['sweep_angle_axis'],
+                   pa['semi_major_axis'], pa['semi_minor_axis'],
+                   pa['inverse_flattening']))
+            f.Conventions = 'CF-1.8'
+            f.description = (
+                "This file combines unscaled IR data and Visible data but no GLM data "
+                "into one NetCDF file. The VIS data is normalized by the solar zenith "
+                "angle. Channels are calibrated by Satpy (fci_l1c_nc) and resampled "
+                "onto the master grid with cv2.resize INTER_NEAREST. Brightness "
+                "temperature differences are computed at native 2 km resolution before "
+                "resampling. x_inds show 0th dimension min and max indices of "
+                "subsetting region. y_inds show 1st dimension.")
+            f.geospatial_lat_min = str(np.nanmin(lat_clean))
+            f.geospatial_lat_max = str(np.nanmax(lat_clean))
+            f.geospatial_lon_min = str(np.nanmin(lon_clean))
+            f.geospatial_lon_max = str(np.nanmax(lon_clean))
+            f.x_inds = rows if do_subset else []       # dim 0 (Y) -- old convention
+            f.y_inds = cols if do_subset else []       # dim 1 (X)
+            f.spatial_resolution = str(xyres) + 'km at nadir'
+
+        def _write(vname, data, long_name, std_name, units, lsd=None):
+            if vname in keys1 or len(np.shape(data)) != 2:
+                return
+            kw = dict(zlib=True, complevel=1, fill_value=Scaler._FillValue)
+            if lsd is not None:
+                kw['least_significant_digit'] = lsd
+            var = f.createVariable(vname, np.int32, ('time', 'Y', 'X',), **kw)
+            var.set_auto_maskandscale(False)
+            var.long_name     = long_name
+            var.standard_name = std_name
+            var.units         = units
+            var.coordinates   = 'longitude latitude time'
+            d, sc, off = _safe_scale(Scaler, data, vname, verbose=verbose)
+            var[0, :, :]     = d
+            var.add_offset   = off
+            var.scale_factor = sc
+
+        if need['ir']:
+            _write('ir_brightness_temperature', bt,
+                   'Infrared Brightness Temperature Image' + pat,
+                   'IR_brightness_temperature', 'kelvin')
+        bt = None
+
+        if need['vis']:
+            _write('visible_reflectance', vis_img,
+                   'Visible Reflectance Normalized by Solar Zenith Angle',
+                   'Visible_Reflectance',
+                   'reflectance_normalized_by_solar_zenith_angle')
+        vis_img = None
+
+        if need['zen'] and zen is not None:
+            _write('solar_zenith_angle', np.degrees(zen).astype(np.float32),
+                   'Solar Zenith Angle', 'solar_zenith_angle', 'degrees', lsd=2)
+        zen = None
+
+        if need['irdiff']:
+            _write('ir_brightness_temperature_diff', bt2,
+                   '6.3 - 10.5 micron Infrared Brightness Temperature Image' + pat,
+                   'IR_brightness_temperature_difference', 'kelvin', lsd=4)
+        bt2 = None
+
+        if need['dirtyir']:
+            _write('dirtyir_brightness_temperature_diff', bt3,
+                   '12.3 - 10.5 micron Dirty Infrared Brightness Temperature '
+                   'Difference Image' + pat,
+                   'Dirty_IR_brightness_temperature_difference', 'kelvin', lsd=4)
+        bt3 = None
+
+        if need['cirrus']:
+            _write('cirrus_reflectance', cirrus_img,
+                   '1.3 micron Near-Infrared Reflectance Image' + pat,
+                   'Cirrus_Band_Reflectance',
+                   'reflectance_normalized_by_solar_zenith_angle', lsd=4)
+        cirrus_img = None
+
+        if need['snowice']:
+            _write('snowice_reflectance', snowice_img,
+                   '1.6 micron Near-Infrared Reflectance Image' + pat,
+                   'Snow_Ice_Band_Reflectance',
+                   'reflectance_normalized_by_solar_zenith_angle', lsd=4)
+        snowice_img = None
+        gc.collect()
+
+        shape_arr = lon_clean.shape[0]
+        if profile:
+            print('   [profile] variable scale + zlib write = %.2f sec'
+                  % (time.time() - t_write))
+    finally:
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+    if verbose:
+        print('Time to write data combined netCDF file = %.2f sec' % (time.time() - t00))
+    return (out_nc, shape_arr)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-#     def calibrate_rad_to_refl(self, radiance, key):
-#         """VIS channel calibration."""
-#         measured = self.get_channel_measured_group_path(key["name"])
-# 
-#         cesi = self.get_and_cache_npxr(measured + "/channel_effective_solar_irradiance").astype(np.float32)
-# 
-#         if cesi == cesi.attrs.get(
-#                 "FillValue", default_fillvals.get(cesi.dtype.str[1:])):
-#             logger.error(
-#                 "channel effective solar irradiance set to fill value, "
-#                 "cannot produce reflectance for {:s}.".format(measured))
-#             return radiance * np.float32(np.nan)
-#         sun_earth_distance = self._compute_sun_earth_distance
-#         res = 100 * radiance * np.float32(np.pi) * np.float32(sun_earth_distance) ** np.float32(2) / solar_irradiance
-#         return res
-# 
-#     @cached_property
-#     def _compute_sun_earth_distance(self) -> float:
-#         """Compute the sun_earth_distance."""
-#         if self.is_iqt:
-#             middle_time_diff = (self.observation_end_time - self.observation_start_time) / 2
-#             utc_date = self.observation_start_time + middle_time_diff
-#             from pyorbital.astronomy import sun_earth_distance_correction
-#             sun_earth_distance = sun_earth_distance_correction(utc_date)
-#             logger.info(f"The value sun_earth_distance is set to {sun_earth_distance} AU.")
-#         else:
-#             sun_earth_distance = np.nanmean(
-#                 self._get_aux_data_lut_vector("earth_sun_distance")) / 149597870.7  # [AU]
-#         return sun_earth_distance        
+if __name__ == '__main__':
+    sys.exit()
